@@ -548,8 +548,10 @@ impl SqlxDatabase {
             super::super::maintenance::rebuild_osv_search(connection).await?;
         }
         sqlx::query(
-            "INSERT INTO app_metadata (key, value) VALUES ('osv_search_rowids_checked', '1')",
+            "INSERT INTO app_metadata (key, value, updated_at)
+             VALUES ('osv_search_rowids_checked', '1', ?)",
         )
+        .bind(chrono::Utc::now().to_rfc3339())
         .execute(connection)
         .await?;
         Ok(())
