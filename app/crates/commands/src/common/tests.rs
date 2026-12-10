@@ -352,6 +352,43 @@ fn osv_zip_reader_skips_seen_and_duplicate_osv_ids() {
     let _ = std::fs::remove_file(zip_path);
 }
 
+#[test]
+fn osv_zip_reader_splits_batches_by_uncompressed_size() {
+    use std::io::Write;
+
+    let zip_path = std::env::temp_dir().join(format!(
+        "qanvuli-osv-reader-size-{}-{}.zip",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    let large = " ".repeat(OSV_IMPORT_BATCH_BYTES / 2 + 1);
+    let oversized = " ".repeat(OSV_IMPORT_BATCH_BYTES + 1);
+    for (name, payload) in [
+        ("UBUNTU-1.json", large.as_str()),
+        ("UBUNTU-2.json", large.as_str()),
+        ("UBUNTU-3.json", oversized.as_str()),
+        ("UBUNTU-4.json", "{}"),
+        ("UBUNTU-5.json", "{}"),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(payload.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+
+    let (batch_tx, mut batch_rx) = mpsc::channel(8);
+    let result = read_osv_zip_batches(&zip_path, None, None, None, batch_tx);
+    std::fs::remove_file(zip_path).unwrap();
+    let ids = result.unwrap();
+    assert_eq!(ids.len(), 5);
+    let mut batches = Vec::new();
+    while let Ok(batch) = batch_rx.try_recv() {
+        batches.push(batch.unwrap().records.len());
+    }
+    assert_eq!(batches, [1, 1, 1, 2]);
+}
+
 #[tokio::test]
 async fn sqlx_zip_ingest_imports_cve_and_builds_stable_search() {
     use qanvuli_core::database::SqlxDatabase;

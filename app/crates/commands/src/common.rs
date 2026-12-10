@@ -107,6 +107,7 @@ pub const OSV_SOURCE_PREFIX_HELP: &str = r"OSV source DB prefix flags:
 
 const INGEST_CHUNK_SIZE: usize = 20_000;
 const OSV_IMPORT_BATCH_SIZE: usize = 6_000;
+const OSV_IMPORT_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const OSV_IMPORT_PIPELINE_CAPACITY: usize = 1;
 pub(crate) const OSV_DOWNLOAD_BUDGET: Duration = Duration::from_secs(4 * 60 * 60);
 pub(crate) const OSV_IMPORT_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
@@ -916,7 +917,7 @@ async fn import_osv_batch(
 ) -> Result<(qanvuli_core::database::OsvImportStats, Duration), String> {
     let started = Instant::now();
     let batch_size = batch.records.len();
-    let import_future = osv_deadline("import database batch", OSV_BATCH_TIMEOUT, async {
+    let import_batch = async {
         retry_osv(
             "import database batch",
             None,
@@ -945,7 +946,15 @@ async fn import_osv_batch(
         )
         .await
         .map_err(|error| format!("failed to import OSV batch: {error}"))
-    });
+    };
+    let import_future = async {
+        // The enclosing ZIP import applies the overall deadline to replacement builds.
+        if initial_replacement {
+            import_batch.await
+        } else {
+            osv_deadline("import database batch", OSV_BATCH_TIMEOUT, import_batch).await
+        }
+    };
     tokio::pin!(import_future);
     let mut heartbeat = tokio::time::interval(OSV_IMPORT_HEARTBEAT);
     heartbeat.tick().await;
@@ -1061,13 +1070,13 @@ fn read_osv_zip_batches(
     let mut archive =
         zip::ZipArchive::new(file).map_err(|err| format!("failed to read OSV zip: {err}"))?;
     let mut records = Vec::with_capacity(OSV_IMPORT_BATCH_SIZE);
+    let mut batch_bytes = 0;
     let mut seen_osv_ids = AHashSet::new();
 
     for index in 0..archive.len() {
         if batch_tx.is_closed() {
             return Err("OSV import stopped before ZIP reading completed".to_owned());
         }
-        let read_started = Instant::now();
         let mut entry = archive
             .by_index(index)
             .map_err(|err| format!("failed to read OSV zip entry {index}: {err}"))?;
@@ -1096,15 +1105,20 @@ fn read_osv_zip_batches(
         entry
             .read_to_string(&mut raw_json)
             .map_err(|err| format!("failed to read {name}: {err}"))?;
-        let _ = read_started;
+        if !records.is_empty() && batch_bytes + raw_json.len() > OSV_IMPORT_BATCH_BYTES {
+            send_osv_import_batch(&batch_tx, &mut records)?;
+            batch_bytes = 0;
+        }
+        batch_bytes += raw_json.len();
         records.push(OsvRawRecord {
             source_path: Some(format!("gs://osv-vulnerabilities/{name}")),
             raw_json,
         });
         seen_osv_ids.insert(osv_id);
 
-        if records.len() >= OSV_IMPORT_BATCH_SIZE {
+        if records.len() >= OSV_IMPORT_BATCH_SIZE || batch_bytes >= OSV_IMPORT_BATCH_BYTES {
             send_osv_import_batch(&batch_tx, &mut records)?;
+            batch_bytes = 0;
         }
     }
 
