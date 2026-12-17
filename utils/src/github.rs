@@ -28,12 +28,19 @@ fn github_token() -> Option<String> {
 }
 
 fn github_client() -> Result<Arc<octocrab::Octocrab>, octocrab::Error> {
-    match github_token() {
+    github_client_with_token(github_token())
+}
+
+fn github_client_with_token(
+    token: Option<String>,
+) -> Result<Arc<octocrab::Octocrab>, octocrab::Error> {
+    // Each TUI task owns its runtime. A global client would outlive its buffer worker.
+    match token {
         Some(token) => octocrab::Octocrab::builder()
             .personal_token(token)
             .build()
             .map(Arc::new),
-        None => Ok(octocrab::instance()),
+        None => octocrab::Octocrab::builder().build().map(Arc::new),
     }
 }
 
@@ -543,6 +550,20 @@ fn release_items_to_sorted_releases(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_clients_are_independent_across_tui_runtimes() {
+        let create_client = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async { github_client_with_token(None).unwrap() })
+        };
+        let first = create_client();
+        let second = create_client();
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
 
     #[test]
     fn authenticates_only_https_github_downloads() {
