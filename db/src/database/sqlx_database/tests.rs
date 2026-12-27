@@ -1194,6 +1194,82 @@ async fn incremental_osv_search_updates_only_changed_projection_and_matches_rebu
 }
 
 #[tokio::test]
+async fn cve_search_refresh_rewrites_only_changed_or_missing_rows() {
+    fn record(id: &str, title: &str, product: &str) -> String {
+        format!(
+            r#"{{"cveMetadata":{{"cveId":"{id}","state":"PUBLISHED"}},"containers":{{"cna":{{"title":"{title}","affected":[{{"vendor":"acme","product":"{product}"}}]}}}}}}"#
+        )
+    }
+    async fn refresh(database: &SqlxDatabase, records: Vec<String>) -> i64 {
+        let (_, ids) = database
+            .import_cve_raw_jsons_deferred_search_with_ids(records)
+            .await
+            .unwrap();
+        let before = row_writes(database).await;
+        database.refresh_cve_search_for_ids(ids).await.unwrap();
+        let written = row_writes(database).await - before;
+        database.check_full_cve_search().await.unwrap();
+        written
+    }
+    async fn row_writes(database: &SqlxDatabase) -> i64 {
+        execute_scalar(database, "SELECT total_changes()").await
+    }
+    async fn execute_scalar(database: &SqlxDatabase, sql: &'static str) -> i64 {
+        database
+            .writer
+            .with_connection(|connection| {
+                Box::pin(async move { sqlx::query_scalar(sql).fetch_one(connection).await })
+            })
+            .await
+            .unwrap()
+    }
+    let hits = async |database: &SqlxDatabase, term: &str| {
+        database.search_cves(term, false, 10).await.unwrap().len()
+    };
+
+    let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    database.initialize().await.unwrap();
+    let first = record("CVE-2099-2001", "alphatitle", "oldproduct");
+    let second = record("CVE-2099-2002", "betatitle", "stable");
+    refresh(&database, vec![first.clone(), second.clone()]).await;
+
+    // Two staged rows are inserted (and later cleared), but no projection or FTS row is written.
+    let unchanged = refresh(&database, vec![first, second.clone()]).await;
+    assert_eq!(unchanged, 2);
+
+    refresh(
+        &database,
+        vec![
+            record("CVE-2099-2001", "gammatitle", "newproduct"),
+            second.clone(),
+        ],
+    )
+    .await;
+    assert_eq!(hits(&database, "alphatitle").await, 0);
+    assert_eq!(hits(&database, "gammatitle").await, 1);
+    assert_eq!(hits(&database, "oldproduct").await, 0);
+    assert_eq!(hits(&database, "newproduct").await, 1);
+    assert_eq!(hits(&database, "betatitle").await, 1);
+
+    // An interrupted refresh from an older version could leave the FTS row missing.
+    for sql in [
+        "DELETE FROM cve_summary_fts WHERE cve_id='CVE-2099-2002'",
+        "DELETE FROM cve_affected_summary_fts WHERE cve_id='CVE-2099-2002'",
+    ] {
+        database
+            .writer
+            .with_connection(|connection| {
+                Box::pin(async move { sqlx::query(sql).execute(connection).await.map(|_| ()) })
+            })
+            .await
+            .unwrap();
+    }
+    refresh(&database, vec![second]).await;
+    assert_eq!(hits(&database, "betatitle").await, 1);
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn incremental_cve_search_refresh_matches_full_rebuild() {
     let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
     database.initialize().await.unwrap();
