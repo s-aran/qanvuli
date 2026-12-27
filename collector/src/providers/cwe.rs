@@ -1,4 +1,4 @@
-use std::io::Write;
+use super::catalog::{self, CatalogDownload};
 use std::path::{Path, PathBuf};
 
 pub const CWE_CATALOG_URL: &str = "https://cwe.mitre.org/data/xml/cwec_latest.xml.zip";
@@ -10,12 +10,7 @@ pub struct CweCatalogFile {
     pub url: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct CweCatalogDownload {
-    pub path: Option<PathBuf>,
-    pub etag: Option<String>,
-    pub last_modified: Option<String>,
-}
+pub type CweCatalogDownload = CatalogDownload;
 
 impl Default for CweCatalogFile {
     fn default() -> Self {
@@ -42,55 +37,16 @@ impl CweCatalogFile {
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) -> Result<CweCatalogDownload, Box<dyn std::error::Error + Send + Sync>> {
-        let client = qanvuli_utils::http::client();
-        let mut request = client.get(&self.url);
-        if let Some(etag) = etag {
-            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
-        }
-        if let Some(last_modified) = last_modified {
-            request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
-        }
-
-        let mut response = request.send().await?;
-        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-            return Ok(CweCatalogDownload {
-                path: None,
-                etag: etag.map(ToOwned::to_owned),
-                last_modified: last_modified.map(ToOwned::to_owned),
-            });
-        }
-
-        response = response.error_for_status()?;
-        let etag = header_string(response.headers(), reqwest::header::ETAG);
-        let last_modified = header_string(response.headers(), reqwest::header::LAST_MODIFIED);
-        let path = path.as_ref().to_path_buf();
-        if let Err(error) = write_response_to_file(&mut response, &path).await {
-            let _ = std::fs::remove_file(&path);
-            return Err(error);
-        }
-
-        Ok(CweCatalogDownload {
-            path: Some(path),
-            etag,
-            last_modified,
-        })
+        catalog::download_if_changed(&self.url, path.as_ref(), etag, last_modified).await
     }
 
     pub async fn download_to(
         &self,
         path: impl AsRef<Path>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut response = qanvuli_utils::http::client()
-            .get(&self.url)
-            .send()
-            .await?
-            .error_for_status()?;
-        let path = path.as_ref();
-        if let Err(error) = write_response_to_file(&mut response, path).await {
-            let _ = std::fs::remove_file(path);
-            return Err(error);
-        }
-        Ok(())
+        self.download_if_changed_to(path, None, None)
+            .await
+            .map(|_| ())
     }
 
     pub async fn download_to_default_path(
@@ -103,26 +59,4 @@ impl CweCatalogFile {
         self.download_to(&path).await?;
         Ok(path)
     }
-}
-
-async fn write_response_to_file(
-    response: &mut reqwest::Response,
-    path: &Path,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut file = std::fs::File::create(path)?;
-    while let Some(chunk) = response.chunk().await? {
-        file.write_all(&chunk)?;
-    }
-    file.flush()?;
-    Ok(())
-}
-
-fn header_string(
-    headers: &reqwest::header::HeaderMap,
-    key: reqwest::header::HeaderName,
-) -> Option<String> {
-    headers
-        .get(key)
-        .and_then(|value| value.to_str().ok())
-        .map(ToOwned::to_owned)
 }

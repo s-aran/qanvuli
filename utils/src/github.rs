@@ -128,16 +128,20 @@ impl GitHubReleaseFile {
             .await?
             .error_for_status()?;
         let mut file = std::fs::File::create(path)?;
-        let mut written = 0_u64;
-        while let Some(chunk) = response.chunk().await? {
-            file.write_all(&chunk)?;
-            written += chunk.len() as u64;
-            if let Some(progress) = &progress {
-                progress(written);
+        let result = async {
+            let mut written = 0_u64;
+            while let Some(chunk) = response.chunk().await? {
+                file.write_all(&chunk)?;
+                written += chunk.len() as u64;
+                if let Some(progress) = &progress {
+                    progress(written);
+                }
             }
+            file.flush()?;
+            Ok(())
         }
-        file.flush()?;
-        Ok(())
+        .await;
+        discard_partial_download(path, result)
     }
 
     /// Downloads an immutable asset with independent HTTP/1.1 range requests.
@@ -242,10 +246,12 @@ impl GitHubReleaseFile {
             .headers(download_headers(&self.url)?)
             .send()?
             .error_for_status()?;
+        let path = path.as_ref();
         let mut file = std::fs::File::create(path)?;
-        std::io::copy(&mut response, &mut file)?;
-        file.flush()?;
-        Ok(())
+        let result = std::io::copy(&mut response, &mut file)
+            .and_then(|_| file.flush())
+            .map_err(Into::into);
+        discard_partial_download(path, result)
     }
 
     pub async fn download_to_default_path(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -269,6 +275,18 @@ impl GitHubReleaseFile {
         }
         self.download_to_blocking(filename)
     }
+}
+
+/// Removes the output of a failed download so a truncated archive is never mistaken for a
+/// complete one.
+fn discard_partial_download(
+    path: &Path,
+    result: Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

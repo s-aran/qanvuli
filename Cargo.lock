@@ -2518,7 +2518,6 @@ dependencies = [
  "clap",
  "qanvuli-core",
  "qanvuli-utils",
- "rayon",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2569,11 +2568,8 @@ dependencies = [
  "flate2",
  "futures",
  "object_store",
- "qanvuli-models",
  "qanvuli-utils",
  "reqwest",
- "serde",
- "serde_json",
  "tokio",
  "url",
 ]
@@ -2582,21 +2578,10 @@ dependencies = [
 name = "qanvuli-core"
 version = "0.1.8"
 dependencies = [
- "ahash",
- "anyhow",
- "chrono",
- "once_cell",
  "qanvuli-collector",
  "qanvuli-db",
  "qanvuli-models",
  "qanvuli-utils",
- "serde",
- "serde_json",
- "serde_valid",
- "simd-json",
- "strum",
- "thiserror 2.0.21",
- "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -2604,16 +2589,13 @@ name = "qanvuli-db"
 version = "0.1.8"
 dependencies = [
  "ahash",
- "anyhow",
  "chrono",
  "libsqlite3-sys",
  "md-5",
- "once_cell",
  "pep440_rs",
  "qanvuli-models",
  "qanvuli-utils",
  "rayon",
- "regex",
  "semver",
  "serde",
  "serde_json",
@@ -2629,11 +2611,9 @@ dependencies = [
 name = "qanvuli-models"
 version = "0.1.8"
 dependencies = [
- "ahash",
  "anyhow",
  "chrono",
  "glob",
- "once_cell",
  "polycvss",
  "qanvuli-utils",
  "quick-xml",
@@ -2649,19 +2629,14 @@ dependencies = [
 name = "qanvuli-utils"
 version = "0.1.8"
 dependencies = [
- "ahash",
  "anyhow",
  "chrono",
  "glob",
  "log",
  "octocrab",
- "once_cell",
- "regex",
  "reqwest",
  "rustls",
  "serde",
- "strum",
- "thiserror 2.0.21",
  "tokio",
  "zip",
 ]
@@ -3372,24 +3347,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_spanned"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "serde_spanned"
-version = "1.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
 name = "serde_urlencoded"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3399,47 +3356,6 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
-]
-
-[[package]]
-name = "serde_valid"
-version = "3.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a812672d5d6c94c0fa540e62dc318728410c78f40d60ae6c07afc845616da5f6"
-dependencies = [
- "indexmap",
- "itertools 0.14.0",
- "num-traits",
- "regex",
- "serde",
- "serde_json",
- "serde_valid_derive",
- "serde_valid_literal",
- "thiserror 1.0.69",
- "toml 0.8.23",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "serde_valid_derive"
-version = "3.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "539cd22aaf48cb9a8932c8b7f5d54f51719b2f826564f9da1a9902ee411d753c"
-dependencies = [
- "itertools 0.14.0",
- "proc-macro2",
- "quote",
- "strsim",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "serde_valid_literal"
-version = "3.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "433e602b939d2e8e8b47f30f919b27a984183974079de2262ca876c2162657c8"
-dependencies = [
- "regex",
 ]
 
 [[package]]
@@ -4184,87 +4100,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "toml"
-version = "0.8.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
-dependencies = [
- "serde",
- "serde_spanned 0.6.9",
- "toml_datetime 0.6.11",
- "toml_edit",
-]
-
-[[package]]
-name = "toml"
-version = "1.2.3+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
-dependencies = [
- "foldhash",
- "indexmap",
- "serde_core",
- "serde_spanned 1.1.3",
- "toml_datetime 1.1.3+spec-1.1.0",
- "toml_parser",
- "toml_writer",
- "winnow 1.0.5",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "1.1.3+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.22.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
-dependencies = [
- "indexmap",
- "serde",
- "serde_spanned 0.6.9",
- "toml_datetime 0.6.11",
- "toml_write",
- "winnow 0.7.15",
-]
-
-[[package]]
-name = "toml_parser"
-version = "1.1.7+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
-dependencies = [
- "winnow 1.0.5",
-]
-
-[[package]]
-name = "toml_write"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
-
-[[package]]
-name = "toml_writer"
-version = "1.2.0+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
-
-[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4949,21 +4784,6 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
-
-[[package]]
-name = "winnow"
-version = "0.7.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "winnow"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "wit-bindgen"

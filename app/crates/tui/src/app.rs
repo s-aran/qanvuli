@@ -264,7 +264,7 @@ impl App {
                 include_cve: true,
                 // Empty Enter is the TUI's browse-all action. Do not append every OSV
                 // advisory to that CVE list.
-                include_osv: !self.main.query.trim().is_empty(),
+                include_osv: false,
                 osv_families: Vec::new(),
                 ecosystems: None,
             }

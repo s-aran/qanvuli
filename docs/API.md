@@ -438,6 +438,8 @@ candidate beside the active database.
 | `commit()` | Remove the backup after a successful install. |
 | `backup_path()` | Inspect the generated backup path. |
 | `recover_interrupted_replacement(target)` | Apply the bounded recovery policy and return `RecoveryAction` values. |
+| `sqlite_database_path(url)` | Return the file a SQLite URL opens, or `None` for in-memory and invalid URLs. |
+| `sqlite_database_url(path)` | Build a creating SQLite URL for a file, encoding characters that are special in URLs. |
 | `remove_sqlite_database_files(path)` | Remove one SQLite main file and its WAL/SHM/journal sidecars. |
 | `remove_interrupted_replacement_candidates(target)` | Remove qanvuli-named candidate files. This requires caller confirmation because another process may own them. |
 

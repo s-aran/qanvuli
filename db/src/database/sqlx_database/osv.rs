@@ -1,3 +1,4 @@
+use super::osv_query::{OSV_SUMMARY_COLUMNS, push_osv_page};
 use super::*;
 
 impl SqlxDatabase {
@@ -30,19 +31,18 @@ impl SqlxDatabase {
             return Ok(Vec::new());
         };
         self.writer.with_connection(|connection| Box::pin(async move {
-            let mut statement = QueryBuilder::<Sqlite>::new("SELECT advisory.osv_id, advisory.published_at, COALESCE(advisory.modified_at, '') AS modified_at, advisory.summary, advisory.details, advisory.withdrawn_at, (SELECT group_concat(COALESCE(package.ecosystem, '') || ':' || COALESCE(package.package_name, ''), ', ') FROM osv_affected_packages AS package WHERE package.osv_id=advisory.osv_id) AS package_summary FROM osv_text_fts JOIN osv_advisories AS advisory ON advisory.osv_id=osv_text_fts.osv_id WHERE osv_text_fts MATCH ");
+            let mut statement = QueryBuilder::<Sqlite>::new(format!("SELECT {OSV_SUMMARY_COLUMNS} FROM osv_text_fts JOIN osv_advisories AS advisory ON advisory.osv_id=osv_text_fts.osv_id WHERE osv_text_fts MATCH "));
             statement.push_bind(query);
-            match sort_order {
-                CveSummarySortOrder::PublishedAsc => statement.push(" ORDER BY advisory.published_at IS NULL ASC, advisory.published_at ASC, advisory.osv_id ASC"),
-                CveSummarySortOrder::PublishedDesc => statement.push(" ORDER BY advisory.published_at IS NULL ASC, advisory.published_at DESC, advisory.osv_id DESC"),
-                CveSummarySortOrder::UpdatedAsc => statement.push(" ORDER BY advisory.modified_at ASC, advisory.osv_id ASC"),
-                CveSummarySortOrder::UpdatedDesc => statement.push(" ORDER BY advisory.modified_at DESC, advisory.osv_id DESC"),
-                CveSummarySortOrder::CveIdAsc | CveSummarySortOrder::ScoreAsc => statement.push(" ORDER BY advisory.osv_id ASC"),
-                CveSummarySortOrder::CveIdDesc | CveSummarySortOrder::ScoreDesc => statement.push(" ORDER BY advisory.osv_id DESC"),
-                CveSummarySortOrder::RelationRankAsc => statement.push(" ORDER BY bm25(osv_text_fts) ASC, advisory.osv_id ASC"),
-                CveSummarySortOrder::RelationRankDesc => statement.push(" ORDER BY bm25(osv_text_fts) DESC, advisory.osv_id DESC"),
-            };
-            statement.push(" LIMIT ").push_bind(limit.max(1)).push(" OFFSET ").push_bind(offset.max(0));
+            push_osv_page(
+                &mut statement,
+                sort_order,
+                [
+                    "bm25(osv_text_fts) ASC, advisory.osv_id ASC",
+                    "bm25(osv_text_fts) DESC, advisory.osv_id DESC",
+                ],
+                limit.max(1),
+                offset.max(0),
+            );
             statement.build_query_as().fetch_all(connection).await
         })).await
     }
@@ -60,19 +60,18 @@ impl SqlxDatabase {
         let ids_json =
             serde_json::to_string(ids).map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
         self.writer.with_connection(|connection| Box::pin(async move {
-            let mut query = QueryBuilder::<Sqlite>::new("SELECT advisory.osv_id, advisory.published_at, COALESCE(advisory.modified_at, '') AS modified_at, advisory.summary, advisory.details, advisory.withdrawn_at, (SELECT group_concat(COALESCE(package.ecosystem, '') || ':' || COALESCE(package.package_name, ''), ', ') FROM osv_affected_packages AS package WHERE package.osv_id=advisory.osv_id) AS package_summary FROM json_each(");
+            let mut query = QueryBuilder::<Sqlite>::new(format!("SELECT {OSV_SUMMARY_COLUMNS} FROM json_each("));
             query.push_bind(ids_json).push(") AS requested JOIN osv_advisories AS advisory ON advisory.osv_id=requested.value");
-            match sort_order {
-                CveSummarySortOrder::PublishedAsc => query.push(" ORDER BY advisory.published_at IS NULL ASC, advisory.published_at ASC, advisory.osv_id ASC"),
-                CveSummarySortOrder::PublishedDesc => query.push(" ORDER BY advisory.published_at IS NULL ASC, advisory.published_at DESC, advisory.osv_id DESC"),
-                CveSummarySortOrder::UpdatedAsc => query.push(" ORDER BY advisory.modified_at ASC, advisory.osv_id ASC"),
-                CveSummarySortOrder::UpdatedDesc => query.push(" ORDER BY advisory.modified_at DESC, advisory.osv_id DESC"),
-                CveSummarySortOrder::CveIdAsc | CveSummarySortOrder::ScoreAsc => query.push(" ORDER BY advisory.osv_id ASC"),
-                CveSummarySortOrder::CveIdDesc | CveSummarySortOrder::ScoreDesc => query.push(" ORDER BY advisory.osv_id DESC"),
-                CveSummarySortOrder::RelationRankAsc => query.push(" ORDER BY CAST(requested.key AS INTEGER) ASC"),
-                CveSummarySortOrder::RelationRankDesc => query.push(" ORDER BY CAST(requested.key AS INTEGER) DESC"),
-            };
-            query.push(" LIMIT ").push_bind(limit.max(1) as i64).push(" OFFSET ").push_bind(offset as i64);
+            push_osv_page(
+                &mut query,
+                sort_order,
+                [
+                    "CAST(requested.key AS INTEGER) ASC",
+                    "CAST(requested.key AS INTEGER) DESC",
+                ],
+                i64::try_from(limit).unwrap_or(i64::MAX).max(1),
+                i64::try_from(offset).unwrap_or(i64::MAX),
+            );
             query.build_query_as().fetch_all(connection).await
         })).await
     }
@@ -86,7 +85,7 @@ impl SqlxDatabase {
         self.writer
             .with_connection(|connection| {
                 Box::pin(async move {
-                    sqlx::query_as("SELECT advisory.osv_id, advisory.published_at, COALESCE(advisory.modified_at, '') AS modified_at, advisory.summary, advisory.details, advisory.withdrawn_at, (SELECT group_concat(COALESCE(package.ecosystem, '') || ':' || COALESCE(package.package_name, ''), ', ') FROM osv_affected_packages AS package WHERE package.osv_id=advisory.osv_id) AS package_summary FROM osv_advisories AS advisory WHERE advisory.osv_id=? COLLATE NOCASE")
+                    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {OSV_SUMMARY_COLUMNS} FROM osv_advisories AS advisory WHERE advisory.osv_id=? COLLATE NOCASE")))
                         .bind(osv_id)
                         .fetch_optional(connection)
                         .await
@@ -264,182 +263,9 @@ impl SqlxDatabase {
 
     /// Imports one OSV advisory atomically.
     pub async fn import_osv_record(&self, record: OsvRawRecord) -> Result<(), sqlx::Error> {
-        self.import_osv_record_with_search(record, true).await
-    }
-
-    async fn import_osv_record_with_search(
-        &self,
-        record: OsvRawRecord,
-        update_search: bool,
-    ) -> Result<(), sqlx::Error> {
-        let advisory = OsvAdvisory::parse_json(record.raw_json.as_bytes()).map_err(|error| {
-            sqlx::Error::Protocol(format!(
-                "invalid OSV JSON from {}: {error}",
-                record.source_path.as_deref().unwrap_or("unknown source")
-            ))
-        })?;
-        advisory
-            .validate_schema_shape()
-            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-        let raw_json = record.raw_json;
-        let modified_at = canonical_utc(advisory.modified.as_deref().expect("validated modified"))
-            .map_err(|error| {
-                sqlx::Error::Protocol(format!("invalid OSV modified timestamp: {error}"))
-            })?;
-        let published_at = advisory
-            .published
-            .as_deref()
-            .map(canonical_utc)
-            .transpose()
-            .map_err(|error| {
-                sqlx::Error::Protocol(format!("invalid OSV published timestamp: {error}"))
-            })?;
-        let withdrawn_at = advisory
-            .withdrawn
-            .as_deref()
-            .map(canonical_utc)
-            .transpose()
-            .map_err(|error| {
-                sqlx::Error::Protocol(format!("invalid OSV withdrawn timestamp: {error}"))
-            })?;
-        let search_aliases = advisory.aliases.join(" ");
-        let search_packages = advisory
-            .affected
-            .iter()
-            .filter_map(|affected| affected.package.as_ref())
-            .flat_map(|package| {
-                [
-                    package.ecosystem.as_deref(),
-                    package.name.as_deref(),
-                    package.purl.as_deref(),
-                ]
-            })
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" ");
-        self.writer
-            .with_connection(|connection| {
-                Box::pin(async move {
-                    let mut transaction = connection.begin().await?;
-                    if update_search {
-                        Self::ensure_osv_search_rowids(&mut transaction).await?;
-                    }
-                    sqlx::query("INSERT OR IGNORE INTO db_sources (source, display_name, source_type, default_filename, raw_format) VALUES ('OSV', 'OSV.dev', 'vulnerability_db', 'all.zip', 'json')")
-                        .execute(&mut *transaction).await?;
-                    sqlx::query("INSERT INTO osv_raw_records (osv_id, source_path, provider_published_at, provider_modified_at, fetched_at, content_hash, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(osv_id) DO UPDATE SET source_path=excluded.source_path, provider_published_at=excluded.provider_published_at, provider_modified_at=excluded.provider_modified_at, fetched_at=excluded.fetched_at, content_hash=excluded.content_hash, raw_json=excluded.raw_json")
-                        .bind(&advisory.id)
-                        .bind(&record.source_path)
-                        .bind(&published_at)
-                        .bind(&modified_at)
-                        .bind(chrono::Utc::now().to_rfc3339())
-                        .bind(Md5::digest(raw_json.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>())
-                        .bind(&raw_json)
-                        .execute(&mut *transaction).await?;
-                    let raw_record_id: i64 = sqlx::query_scalar("SELECT id FROM osv_raw_records WHERE osv_id=?")
-                        .bind(&advisory.id).fetch_one(&mut *transaction).await?;
-                    sqlx::query("INSERT INTO osv_advisories (osv_id, schema_version, published_at, modified_at, withdrawn_at, summary, details, raw_record_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(osv_id) DO UPDATE SET schema_version=excluded.schema_version, published_at=excluded.published_at, modified_at=excluded.modified_at, withdrawn_at=excluded.withdrawn_at, summary=excluded.summary, details=excluded.details, raw_record_id=excluded.raw_record_id")
-                        .bind(&advisory.id)
-                        .bind(advisory.schema_version.as_deref().unwrap_or_default())
-                        .bind(&published_at)
-                        .bind(&modified_at)
-                        .bind(&withdrawn_at)
-                        .bind(&advisory.summary)
-                        .bind(&advisory.details)
-                        .bind(raw_record_id)
-                        .execute(&mut *transaction).await?;
-                    let now = chrono::Utc::now().to_rfc3339();
-                    sqlx::query("INSERT INTO vulnerability_identifiers (identifier, identifier_type, source, first_seen_at, last_seen_at) VALUES (?, 'osv', 'OSV', ?, ?) ON CONFLICT(identifier) DO UPDATE SET last_seen_at=excluded.last_seen_at")
-                        .bind(&advisory.id).bind(&now).bind(&now).execute(&mut *transaction).await?;
-                    sqlx::query("DELETE FROM osv_aliases WHERE osv_id=?").bind(&advisory.id).execute(&mut *transaction).await?;
-                    sqlx::query("DELETE FROM osv_references WHERE osv_id=?").bind(&advisory.id).execute(&mut *transaction).await?;
-                    sqlx::query("DELETE FROM osv_range_events WHERE range_id IN (SELECT id FROM osv_ranges WHERE affected_package_id IN (SELECT id FROM osv_affected_packages WHERE osv_id=?))").bind(&advisory.id).execute(&mut *transaction).await?;
-                    sqlx::query("DELETE FROM osv_ranges WHERE affected_package_id IN (SELECT id FROM osv_affected_packages WHERE osv_id=?)").bind(&advisory.id).execute(&mut *transaction).await?;
-                    sqlx::query("DELETE FROM osv_versions WHERE affected_package_id IN (SELECT id FROM osv_affected_packages WHERE osv_id=?)").bind(&advisory.id).execute(&mut *transaction).await?;
-                    sqlx::query("DELETE FROM osv_affected_packages WHERE osv_id=?").bind(&advisory.id).execute(&mut *transaction).await?;
-                    delete_osv_identifier_edges(&mut transaction, &advisory.id).await?;
-                    for (relation_type, identifiers) in [("alias", &advisory.aliases), ("upstream", &advisory.upstream), ("related", &advisory.related)] {
-                        for identifier in identifiers {
-                            let identifier_type = if identifier.starts_with("CVE-") { "cve" } else if identifier.starts_with("GHSA-") { "ghsa" } else { "other" };
-                            sqlx::query("INSERT INTO vulnerability_identifiers (identifier, identifier_type, source, first_seen_at, last_seen_at) VALUES (?, ?, 'OSV', ?, ?) ON CONFLICT(identifier) DO UPDATE SET last_seen_at=excluded.last_seen_at")
-                                .bind(identifier).bind(identifier_type).bind(&now).bind(&now).execute(&mut *transaction).await?;
-                            if relation_type == "alias" {
-                                sqlx::query("INSERT OR IGNORE INTO osv_aliases(osv_id, alias_id) VALUES (?, ?)")
-                                    .bind(&advisory.id).bind(identifier).execute(&mut *transaction).await?;
-                            }
-                            sqlx::query("INSERT OR REPLACE INTO vulnerability_identifier_edges(from_identifier, to_identifier, relation_type, source, confidence, evidence_json, created_at) VALUES (?, ?, ?, 'OSV', 'high', '{}', ?)")
-                                .bind(&advisory.id).bind(identifier).bind(relation_type).bind(&now).execute(&mut *transaction).await?;
-                            if relation_type != "upstream" {
-                                sqlx::query("INSERT OR REPLACE INTO vulnerability_identifier_edges(from_identifier, to_identifier, relation_type, source, confidence, evidence_json, created_at) VALUES (?, ?, ?, 'OSV', 'high', '{}', ?)")
-                                    .bind(identifier).bind(&advisory.id).bind(relation_type).bind(&now).execute(&mut *transaction).await?;
-                            }
-                        }
-                    }
-                    for reference in advisory.references.iter().filter(|reference| reference.url.is_some()) {
-                        sqlx::query("INSERT OR IGNORE INTO osv_references(osv_id, reference_type, url) VALUES (?, ?, ?)")
-                            .bind(&advisory.id).bind(&reference.reference_type).bind(&reference.url).execute(&mut *transaction).await?;
-                    }
-                    for (affected_order, affected) in advisory.affected.iter().enumerate() {
-                        let package = affected.package.as_ref();
-                        let source_ecosystem =
-                            package.and_then(|value| value.ecosystem.as_deref());
-                        let parsed_package_purl = package
-                            .and_then(|value| value.purl.as_deref())
-                            .and_then(parse_package_purl);
-                        let package_ecosystem = canonical_imported_package_ecosystem(
-                            source_ecosystem,
-                            parsed_package_purl
-                                .as_ref()
-                                .map(|parsed| parsed.ecosystem.as_str()),
-                        );
-                        let package_name = package
-                            .and_then(|value| value.name.as_deref())
-                            .map(|name| {
-                                package_ecosystem.as_deref().or(source_ecosystem).map_or_else(
-                                    || name.to_owned(),
-                                    |ecosystem| normalize_package_name(ecosystem, name),
-                                )
-                            });
-                        let package_purl =
-                            parsed_package_purl.map(|parsed| parsed.identity_purl);
-                        sqlx::query("INSERT INTO osv_affected_packages (osv_id, affected_order, ecosystem, package_name, purl) VALUES (?, ?, ?, ?, ?)")
-                            .bind(&advisory.id)
-                            .bind(i64::try_from(affected_order).unwrap_or(i64::MAX))
-                            .bind(package_ecosystem)
-                            .bind(package_name)
-                            .bind(package_purl)
-                            .execute(&mut *transaction).await?;
-                        let package_id: i64 = sqlx::query_scalar("SELECT last_insert_rowid()").fetch_one(&mut *transaction).await?;
-                        for (range_order, range) in affected.ranges.iter().enumerate() {
-                            sqlx::query("INSERT INTO osv_ranges (affected_package_id, affected_order, range_order, range_type) VALUES (?, ?, ?, ?)")
-                                .bind(package_id)
-                                .bind(i64::try_from(affected_order).unwrap_or(i64::MAX))
-                                .bind(i64::try_from(range_order).unwrap_or(i64::MAX))
-                                .bind(range.range_type.as_deref().unwrap_or("ECOSYSTEM"))
-                                .execute(&mut *transaction).await?;
-                            let range_id: i64 = sqlx::query_scalar("SELECT last_insert_rowid()").fetch_one(&mut *transaction).await?;
-                            let mut event_order = 0_i64;
-                            for event in &range.events {
-                                for (kind, value) in event.event_pairs() {
-                                    sqlx::query("INSERT INTO osv_range_events (range_id, event_type, value, event_order) VALUES (?, ?, ?, ?)")
-                                        .bind(range_id).bind(kind).bind(value).bind(event_order).execute(&mut *transaction).await?;
-                                    event_order += 1;
-                                }
-                            }
-                        }
-                        for version in &affected.versions {
-                            sqlx::query("INSERT OR IGNORE INTO osv_versions VALUES (?, ?)")
-                                .bind(package_id).bind(version).execute(&mut *transaction).await?;
-                        }
-                    }
-                    if update_search {
-                        sqlx::query("DELETE FROM osv_text_fts WHERE rowid=(SELECT rowid FROM osv_advisories WHERE osv_id=?)").bind(&advisory.id).execute(&mut *transaction).await?;
-                        sqlx::query("INSERT INTO osv_text_fts(rowid, osv_id, summary, details, aliases, packages) VALUES ((SELECT rowid FROM osv_advisories WHERE osv_id=?), ?, ?, ?, ?, ?)")
-                            .bind(&advisory.id).bind(&advisory.id).bind(advisory.summary.as_deref().unwrap_or_default()).bind(advisory.details.as_deref().unwrap_or_default()).bind(search_aliases).bind(search_packages).execute(&mut *transaction).await?;
-                    }
-                    transaction.commit().await
-                })
-            })
+        self.import_osv_record_batch(vec![record], true, false)
             .await
+            .map(|_| ())
     }
 
     async fn import_osv_record_batch(

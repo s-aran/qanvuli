@@ -410,3 +410,23 @@ async fn sbom_cli_scans_cyclonedx_metadata_root_and_deduplicates_top_level_compo
         "GHSA-2099-CYCLONEDX"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn pretty_flag_indents_json_wherever_it_is_placed() {
+    let fixture = vulnerable_npm_sbom_fixture().await;
+    let run = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_qanvuli"))
+            .args(["--db-url", &fixture.database_url])
+            .args(arguments)
+            .output()
+            .expect("the CLI should start");
+        assert!(output.status.success(), "{arguments:?}");
+        String::from_utf8(output.stdout).expect("stdout should be UTF-8")
+    };
+    let compact = run(&["db", "status"]);
+    assert_eq!(compact.trim_end().lines().count(), 1);
+    for arguments in [["--pretty", "db", "status"], ["db", "status", "--pretty"]] {
+        let pretty = run(&arguments);
+        assert!(pretty.lines().count() > 1, "{arguments:?}");
+    }
+}

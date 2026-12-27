@@ -9,7 +9,7 @@ use crate::{
     response,
 };
 use qanvuli_app_commands::common::{
-    CveArchiveOwnership, apply_delta_updates, cleanup_processed_cve_archive, redact_database_url,
+    apply_delta_updates, cleanup_applied_delta_archives, redact_database_url,
     sync_all_enrichment_sources_after_update,
 };
 use qanvuli_core::database::{
@@ -1074,7 +1074,7 @@ pub(crate) async fn known_exploited(
             .map_err(|err| mcp_error(err.to_string()))?;
         (count, entries)
     };
-    let has_more = cve_id.is_none() && offset + (entries.len() as u64) < count;
+    let has_more = cve_id.is_none() && offset.saturating_add(entries.len() as u64) < count;
     response::tool_result(json!({
         "available": true,
         "cve_id": cve_id,
@@ -1351,9 +1351,9 @@ pub(crate) async fn apply_updates(db: &CveDatabase) -> Result<CallToolResult, Mc
     let applied = apply_delta_updates(db, None, None)
         .await
         .map_err(mcp_error)?;
-    let cve_changed = !applied.is_empty();
+    cleanup_applied_delta_archives(&applied, false);
 
-    sync_all_enrichment_sources_after_update(db, "mcp update_db", cve_changed)
+    sync_all_enrichment_sources_after_update(db, "mcp update_db")
         .await
         .map_err(mcp_error)?;
 
@@ -1364,11 +1364,6 @@ pub(crate) async fn apply_updates(db: &CveDatabase) -> Result<CallToolResult, Mc
     db.rebuild_identifier_graph()
         .await
         .map_err(|err| mcp_error(format!("failed to rebuild identifier graph: {err}")))?;
-
-    for path in &applied {
-        cleanup_processed_cve_archive(path, CveArchiveOwnership::Downloaded, false)
-            .map_err(mcp_error)?;
-    }
 
     response::tool_result(json!({
         "updated": true,

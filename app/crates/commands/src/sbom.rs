@@ -59,13 +59,26 @@ impl Args {
 /// Reads an SBOM JSON file and prints local vulnerability findings as JSON.
 pub async fn run(db_url: &str, args: Args) -> Result<(), String> {
     let input_path = args.path()?.to_path_buf();
-    if args.sarif_output.as_deref() == Some(input_path.as_path()) {
+    if args
+        .sarif_output
+        .as_deref()
+        .is_some_and(|output| refers_to_same_file(output, &input_path))
+    {
         return Err("--sarif-output must not overwrite the input SBOM".to_owned());
     }
     let db = connect_database(db_url).await?;
     let operation_result = run_with_database(db.clone(), args, input_path).await;
     let close_result = close_database(db).await;
     operation_result.and(close_result)
+}
+
+/// Compares resolved paths, so aliases such as `./sbom.json` and symlinks are recognized.
+fn refers_to_same_file(left: &Path, right: &Path) -> bool {
+    left == right
+        || std::fs::canonicalize(left)
+            .ok()
+            .zip(std::fs::canonicalize(right).ok())
+            .is_some_and(|(left, right)| left == right)
 }
 
 async fn run_with_database(
@@ -444,9 +457,13 @@ async fn search_package(
     }
 
     let limit = usize::try_from(per_package_limit).unwrap_or(usize::MAX);
-    cve_findings.truncate(limit);
-    osv_findings.truncate(limit);
-    unverified_name_matches.truncate(limit);
+    limit_distinct(&mut cve_findings, limit, cve_finding_key_from_finding);
+    limit_distinct(&mut osv_findings, limit, osv_finding_key_from_finding);
+    limit_distinct(
+        &mut unverified_name_matches,
+        limit,
+        cve_finding_key_from_finding,
+    );
 
     Ok(PackageSearchResult {
         package_name: package.name.clone(),
@@ -455,6 +472,14 @@ async fn search_package(
         unverified_name_matches,
         unresolved_versions,
     })
+}
+
+/// Keeps the first `limit` findings with distinct keys. Several advisories can report the same
+/// CVE, and those repetitions must not consume the per-package limit.
+fn limit_distinct<T, K: Ord>(findings: &mut Vec<T>, limit: usize, key: impl Fn(&T) -> K) {
+    let mut seen = BTreeSet::new();
+    findings.retain(|finding| seen.insert(key(finding)));
+    findings.truncate(limit);
 }
 
 fn matches_since(value: Option<&str>, since: Option<&str>) -> bool {
@@ -1093,7 +1118,21 @@ fn sarif_artifact_uri(input_path: &Path) -> String {
     } else {
         input_path
     };
-    path.to_string_lossy().replace('\\', "/")
+    percent_encode_uri_path(&path.to_string_lossy().replace('\\', "/"))
+}
+
+/// Encodes a relative path as a URI reference. `:` is encoded because an unescaped colon in the
+/// first segment would be read as a URI scheme.
+fn percent_encode_uri_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=@".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            write!(&mut encoded, "%{byte:02X}").expect("writing to a String cannot fail");
+        }
+    }
+    encoded
 }
 
 fn nonempty_or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
@@ -1173,6 +1212,44 @@ fn package_ref_from_purl(purl: &str, fallback_version: Option<&str>) -> Option<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_findings_do_not_consume_the_per_package_limit() {
+        let mut findings = vec![("CVE-1", 1), ("CVE-1", 2), ("CVE-2", 3), ("CVE-3", 4)];
+        limit_distinct(&mut findings, 2, |finding| finding.0);
+        assert_eq!(findings, vec![("CVE-1", 1), ("CVE-2", 3)]);
+    }
+
+    #[test]
+    fn sarif_output_guard_recognizes_path_aliases() {
+        let directory = std::env::temp_dir().join(format!(
+            "qanvuli-sarif-guard-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(directory.join("nested")).unwrap();
+        let input = directory.join("sbom.json");
+        std::fs::write(&input, b"{}").unwrap();
+
+        assert!(refers_to_same_file(&input, &input));
+        assert!(refers_to_same_file(
+            &directory.join("nested/../sbom.json"),
+            &input
+        ));
+        assert!(!refers_to_same_file(
+            &directory.join("report.sarif"),
+            &input
+        ));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn sarif_artifact_uris_are_percent_encoded() {
+        assert_eq!(
+            sarif_artifact_uri(Path::new("dir/my sbom#1%.json")),
+            "dir/my%20sbom%231%25.json"
+        );
+    }
 
     #[test]
     fn loads_minimal_spdx_sbom() {

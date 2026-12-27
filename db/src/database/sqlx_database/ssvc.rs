@@ -1,5 +1,4 @@
 use super::*;
-use qanvuli_models::ssvc::{SsvcAssessment, assessments_from_cve};
 use std::str::FromStr;
 
 pub(super) type SsvcRow = (
@@ -16,24 +15,21 @@ pub(super) type SsvcRow = (
 
 pub(super) async fn replace_ssvc_for_cves(
     transaction: &mut sqlx::SqliteConnection,
-    records: &[(CveParentInput, Value)],
+    records: &[CveBatchInput],
     insert_only: bool,
 ) -> Result<(), sqlx::Error> {
     let assessments = records
         .iter()
-        .map(|(_, value)| assessments_from_cve(value).map_err(sqlx::Error::Protocol))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<SsvcAssessment>>();
+        .flat_map(|record| &record.ssvc)
+        .collect::<Vec<_>>();
 
     if !insert_only {
         for chunk in records.chunks(900) {
             let mut query =
                 QueryBuilder::<Sqlite>::new("DELETE FROM ssvc_assessments WHERE cve_id IN (");
             let mut separated = query.separated(", ");
-            for (parent, _) in chunk {
-                separated.push_bind(&parent.cve_id);
+            for record in chunk {
+                separated.push_bind(&record.parent.cve_id);
             }
             query.push(")");
             query.build().execute(&mut *transaction).await?;

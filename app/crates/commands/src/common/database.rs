@@ -1,8 +1,9 @@
 //! Database and JSON helpers shared by commands.
 
 use qanvuli_core::database::SqlxDatabase;
+pub(crate) use qanvuli_core::database::sqlite_database_path as sqlite_file_path;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use url::Url;
 
 /// Opens the configured database.
@@ -13,6 +14,18 @@ pub async fn connect_database(db_url: &str) -> Result<SqlxDatabase, String> {
             redact_database_url(db_url)
         )
     })
+}
+
+/// Opens the configured database and verifies that this build can use its schema.
+pub async fn open_database(db_url: &str) -> Result<SqlxDatabase, String> {
+    let db = connect_database(db_url).await?;
+    if let Err(error) = db.check_required_schema().await {
+        let _ = db.close().await;
+        return Err(format!(
+            "database rebuild required or check failed: {error}"
+        ));
+    }
+    Ok(db)
 }
 
 /// Closes the database.
@@ -48,21 +61,16 @@ pub fn default_db_connection_string() -> Result<String, String> {
     Ok(format!("sqlite:{path}?mode=rwc"))
 }
 
-pub(crate) fn sqlite_file_path(db_url: &str) -> Option<PathBuf> {
-    if let Some(value) = db_url.strip_prefix("sqlite:") {
-        let file_url = Url::parse(&format!("file:{value}")).ok()?;
-        if let Ok(path) = file_url.to_file_path() {
-            return Some(path);
-        }
-    }
-    let value = db_url.strip_prefix("sqlite://")?;
-    let path = value.split_once('?').map_or(value, |(path, _)| path);
-    (!path.is_empty() && path != ":memory:").then(|| PathBuf::from(path))
+static PRETTY_JSON: AtomicBool = AtomicBool::new(false);
+
+/// Selects indented output for every later [`print_json`] call in this process.
+pub fn set_pretty_json(pretty: bool) {
+    PRETTY_JSON.store(pretty, Ordering::Relaxed);
 }
 
 /// Prints a value as JSON, honoring the global `--pretty` flag.
 pub fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
-    let text = if std::env::args_os().any(|arg| arg == "--pretty") {
+    let text = if PRETTY_JSON.load(Ordering::Relaxed) {
         simd_json::to_string_pretty(value)
     } else {
         simd_json::to_string(value)

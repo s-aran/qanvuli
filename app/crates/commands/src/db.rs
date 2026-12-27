@@ -1,4 +1,4 @@
-use super::common::{connect_database, print_json};
+use super::common::{close_database, connect_database, print_json};
 use std::time::Instant;
 
 /// CLI arguments for `qanvuli db`.
@@ -100,10 +100,7 @@ pub async fn run(db_url: &str, args: Args) -> Result<(), String> {
             print_json(&serde_json::json!({"ok": true}))?;
         }
     }
-    db.close()
-        .await
-        .map_err(|error| format!("failed to close database: {error}"))?;
-    Ok(())
+    close_database(db).await
 }
 
 fn check_report(mode: &str) -> serde_json::Value {

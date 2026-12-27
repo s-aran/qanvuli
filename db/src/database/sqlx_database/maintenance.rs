@@ -55,7 +55,7 @@ impl SqlxDatabase {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Closes the writer before database replacement.
     pub async fn close(self) -> Result<(), sqlx::Error> {
         self.writer.close().await
     }
@@ -199,7 +199,7 @@ impl SqlxDatabase {
         schema::SCHEMA_VERSION
     }
 
-    /// Finds a CVE by its public identifier.
+    /// Atomically replaces the current KEV snapshot.
     pub async fn import_kev_json(&self, raw_json: String) -> Result<usize, sqlx::Error> {
         Ok(self.import_kev_json_with_status(raw_json, true).await?.0)
     }
@@ -238,6 +238,8 @@ impl SqlxDatabase {
                 .execute(&mut *transaction).await?;
             let raw_record_id: i64 = sqlx::query_scalar("SELECT id FROM kev_raw_records WHERE record_id=?")
                 .bind(&catalog.catalog_version).fetch_one(&mut *transaction).await?;
+            // The catalog is a complete snapshot: entries CISA withdrew must not stay listed.
+            sqlx::query("DELETE FROM kev_entries").execute(&mut *transaction).await?;
             for entry in catalog.vulnerabilities {
                 sqlx::query("INSERT INTO kev_entries (cve_id, raw_record_id, vendor_project, product, vulnerability_name, date_added, short_description, required_action, due_date, known_ransomware_campaign_use, notes, fetched_at) SELECT cve_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM cve WHERE cve_id=? ON CONFLICT(cve_id) DO UPDATE SET raw_record_id=excluded.raw_record_id, vendor_project=excluded.vendor_project, product=excluded.product, vulnerability_name=excluded.vulnerability_name, date_added=excluded.date_added, short_description=excluded.short_description, required_action=excluded.required_action, due_date=excluded.due_date, known_ransomware_campaign_use=excluded.known_ransomware_campaign_use, notes=excluded.notes, fetched_at=excluded.fetched_at")
                     .bind(raw_record_id)

@@ -1,4 +1,4 @@
-use super::common::{DEFAULT_LIMIT, DateFilter, connect_database, print_json};
+use super::common::{DEFAULT_LIMIT, DateFilter, close_database, open_database, print_json};
 use qanvuli_core::database::{
     SqlxCveSearch, SqlxCvssSearch, SsvcAutomatable, SsvcExploitation, SsvcSearch,
     SsvcTechnicalImpact,
@@ -147,10 +147,7 @@ impl Args {
 
 /// Runs a CVE search and prints raw, summary, or enriched JSON results.
 pub async fn run(db_url: &str, args: Args) -> Result<(), String> {
-    let db = connect_database(db_url).await?;
-    db.check_required_schema()
-        .await
-        .map_err(|error| format!("database rebuild required or check failed: {error}"))?;
+    let db = open_database(db_url).await?;
     let limit = i64::try_from(args.limit.unwrap_or(DEFAULT_LIMIT)).unwrap_or(i64::MAX);
     let offset = i64::try_from(args.offset.unwrap_or_default()).unwrap_or(i64::MAX);
     if args.source == SearchSource::Osv {
@@ -189,9 +186,7 @@ pub async fn run(db_url: &str, args: Args) -> Result<(), String> {
             .await
             .map_err(|error| format!("failed to search OSV advisories: {error}"))?;
         print_json(&advisories)?;
-        db.close()
-            .await
-            .map_err(|error| format!("failed to close database: {error}"))?;
+        close_database(db).await?;
         return Ok(());
     }
     let date_filter = args.date_filter()?;
@@ -207,9 +202,7 @@ pub async fn run(db_url: &str, args: Args) -> Result<(), String> {
                 .map_err(|error| format!("failed to encode CVE: {error}"))?
         };
         print_json(&output)?;
-        db.close()
-            .await
-            .map_err(|error| format!("failed to close database: {error}"))?;
+        close_database(db).await?;
         return Ok(());
     }
     let filters = SqlxCveSearch {
@@ -263,10 +256,7 @@ pub async fn run(db_url: &str, args: Args) -> Result<(), String> {
     } else {
         print_json(&cves)?;
     }
-    db.close()
-        .await
-        .map_err(|error| format!("failed to close database: {error}"))?;
-    Ok(())
+    close_database(db).await
 }
 
 fn option_text(value: Option<&str>) -> Option<&str> {

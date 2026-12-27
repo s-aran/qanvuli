@@ -345,9 +345,10 @@ impl SqlxDatabase {
                                 .or(default_status.as_deref())
                                 .is_none_or(|status| status.eq_ignore_ascii_case("affected"))
                         })
-                        .filter_map(|version| {
-                            version.less_than.clone().or(version.less_than_or_equal.clone())
-                        })
+                        // `lessThanOrEqual` names the last affected version and `*` an open or
+                        // wildcard bound, so neither identifies a release containing the fix.
+                        .filter_map(|version| version.less_than.clone())
+                        .filter(|version| !version.contains('*'))
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect::<Vec<_>>();

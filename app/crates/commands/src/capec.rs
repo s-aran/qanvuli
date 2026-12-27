@@ -1,7 +1,7 @@
 use qanvuli_core::database::CapecSearchFilters;
 
 use super::{
-    common::{DEFAULT_LIMIT, connect_database, print_json},
+    common::{DEFAULT_LIMIT, close_database, open_database, print_json},
     cwe::{catalog_query, parse_id},
 };
 
@@ -39,10 +39,7 @@ pub struct Args {
 }
 
 pub async fn run(db_url: &str, args: Args) -> Result<(), String> {
-    let db = connect_database(db_url).await?;
-    db.check_required_schema()
-        .await
-        .map_err(|error| format!("database rebuild required or check failed: {error}"))?;
+    let db = open_database(db_url).await?;
 
     if let Some(id) = args.id {
         let id = parse_id(&id, "CAPEC")?;
@@ -73,7 +70,5 @@ pub async fn run(db_url: &str, args: Args) -> Result<(), String> {
             .map_err(|error| format!("failed to search CAPEC catalog: {error}"))?;
         print_json(&rows)?;
     }
-    db.close()
-        .await
-        .map_err(|error| format!("failed to close database: {error}"))
+    close_database(db).await
 }

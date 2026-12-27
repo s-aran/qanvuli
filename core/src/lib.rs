@@ -5,7 +5,7 @@ pub mod database {
     pub use qanvuli_db::database::replacement::{
         DatabaseReplacement, RecoveryAction, ReplacementError, candidate_database_path,
         recover_interrupted_replacement, remove_interrupted_replacement_candidates,
-        remove_sqlite_database_files,
+        remove_sqlite_database_files, sqlite_database_path, sqlite_database_url,
     };
     pub use qanvuli_db::{
         AffectedStatus, CapecCategory, CapecCategoryDetail, CapecDetail, CapecEntry, CapecHistory,

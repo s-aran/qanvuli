@@ -25,7 +25,8 @@ pub mod database;
 
 pub use catalog::{download_latest_cwe_catalog, sync_capec_catalog, sync_cwe_catalog};
 pub use database::{
-    close_database, connect_database, default_db_connection_string, print_json, redact_database_url,
+    close_database, connect_database, default_db_connection_string, open_database, print_json,
+    redact_database_url, set_pretty_json,
 };
 
 /// Default row limit used by CLI search commands.
@@ -105,7 +106,12 @@ pub const OSV_SOURCE_PREFIX_HELP: &str = r"OSV source DB prefix flags:
     --osv-gsd            Global Security Database
 ";
 
+/// Records selected by one unit of `--max-chunks`.
 const INGEST_CHUNK_SIZE: usize = 20_000;
+/// Records read and committed together. Two batches are in memory at once, so this bounds the peak.
+/// Keep it a multiple of the database's 2,000-record parse batch: when records describe the same CWE
+/// differently, the last parse batch wins, so shifting those boundaries changes the stored text.
+const CVE_IMPORT_BATCH_SIZE: usize = 4_000;
 const OSV_IMPORT_BATCH_SIZE: usize = 6_000;
 const OSV_IMPORT_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const OSV_IMPORT_PIPELINE_CAPACITY: usize = 1;
@@ -117,6 +123,8 @@ const OSV_MAX_ATTEMPTS: u32 = 3;
 const OSV_IMPORT_HEARTBEAT: Duration = Duration::from_secs(10);
 pub(crate) const OSV_IMPORT_ID_PREFIXES_METADATA_KEY: &str = "osv_import_id_prefixes";
 pub(crate) const CVE_DELTA_CURSOR_METADATA_KEY: &str = "cve_delta_cursor";
+/// `1` while CVE records may exist that the stored KEV and EPSS snapshots were not linked to.
+const RISK_FEED_RELINK_METADATA_KEY: &str = "risk_feed_relink_pending";
 const CVE_DAILY_UPDATE_AFTER: TimeDelta = TimeDelta::hours(24);
 const CVE_FULL_UPDATE_AFTER: TimeDelta = TimeDelta::days(14);
 
@@ -367,29 +375,59 @@ fn is_empty_osv_database_dir(database_dir: &str) -> bool {
 }
 
 /// Synchronizes enrichment feeds that are distributed separately from CVE records.
-pub async fn sync_risk_feeds(
-    db: SqlxDatabase,
+///
+/// KEV and EPSS rows are only stored for CVEs that already exist. After a CVE import, both feeds
+/// are therefore applied again even when their content is unchanged.
+pub async fn sync_risk_feeds(db: SqlxDatabase, label: &str) -> Result<bool, String> {
+    apply_risk_feeds(
+        &db,
+        label,
+        async { download_kev_json().await.map_err(|error| error.to_string()) },
+        async {
+            download_epss_current_csv()
+                .await
+                .map_err(|error| error.to_string())
+        },
+    )
+    .await
+}
+
+async fn apply_risk_feeds(
+    db: &SqlxDatabase,
     label: &str,
-    cve_changed: bool,
+    kev: impl Future<Output = Result<String, String>>,
+    epss: impl Future<Output = Result<String, String>>,
 ) -> Result<bool, String> {
-    let label = label.to_owned();
-    let kev = download_kev_json()
+    // The flag is persistent, so an update that failed after importing CVEs is completed by the
+    // next one even if that run finds no new CVE archive.
+    let relink = db
+        .metadata_value(RISK_FEED_RELINK_METADATA_KEY)
+        .await
+        .map_err(|error| format!("{label}: failed to read risk feed state: {error}"))?
+        .as_deref()
+        == Some("1");
+    let kev = kev
         .await
         .map_err(|error| format!("{label}: failed to download CISA KEV: {error}"))?;
     let (_, kev_changed) = db
-        .import_kev_json_with_status(kev, cve_changed)
+        .import_kev_json_with_status(kev, relink)
         .await
         .map_err(|error| format!("{label}: failed to import CISA KEV: {error}"))?;
-    let epss = download_epss_current_csv()
+    let epss = epss
         .await
         .map_err(|error| format!("{label}: failed to download FIRST EPSS: {error}"))?;
     let (_, epss_changed) = db
-        .import_epss_csv_with_status(epss, cve_changed)
+        .import_epss_csv_with_status(epss, relink)
         .await
         .map_err(|error| format!("{label}: failed to import FIRST EPSS: {error}"))?;
     db.check_required_schema()
         .await
         .map_err(|error| format!("{label}: enrichment database check failed: {error}"))?;
+    if relink {
+        db.set_metadata_value(RISK_FEED_RELINK_METADATA_KEY, "0")
+            .await
+            .map_err(|error| format!("{label}: failed to store risk feed state: {error}"))?;
+    }
     if !kev_changed {
         eprintln!("{label}: CISA KEV unchanged; database write skipped");
     }
@@ -589,9 +627,11 @@ pub(crate) async fn import_downloaded_osv_selection(
         Some(&download.selection),
         download.target_osv_ids.as_ref(),
         &download.cursor,
-        mode,
-        eager_cleanup,
-        timeout,
+        OsvZipImportOptions {
+            mode,
+            eager_cleanup,
+            timeout,
+        },
     )
     .await;
     let imported = result?;
@@ -691,11 +731,21 @@ pub async fn import_osv_zip(
         selection,
         None,
         completion_cursor,
-        OsvImportMode::IncrementalUpdate,
-        false,
-        OSV_IMPORT_TIMEOUT,
+        OsvZipImportOptions {
+            mode: OsvImportMode::IncrementalUpdate,
+            eager_cleanup: false,
+            timeout: OSV_IMPORT_TIMEOUT,
+        },
     )
     .await
+}
+
+/// How [`import_osv_zips`] applies its archives.
+struct OsvZipImportOptions {
+    mode: OsvImportMode,
+    /// Removes each archive as soon as its records are committed.
+    eager_cleanup: bool,
+    timeout: Duration,
 }
 
 async fn import_osv_zips(
@@ -704,10 +754,13 @@ async fn import_osv_zips(
     selection: Option<&OsvImportSelection>,
     target_osv_ids: Option<&AHashSet<String>>,
     completion_cursor: &str,
-    mode: OsvImportMode,
-    eager_cleanup: bool,
-    timeout: Duration,
+    options: OsvZipImportOptions,
 ) -> Result<usize, String> {
+    let OsvZipImportOptions {
+        mode,
+        eager_cleanup,
+        timeout,
+    } = options;
     let initial_replacement = mode == OsvImportMode::InitialReplacement;
     let deadline = tokio::time::Instant::now() + timeout;
     osv_deadline("begin sync", timeout.min(OSV_BATCH_TIMEOUT), async {
@@ -1534,6 +1587,20 @@ pub fn cleanup_processed_cve_archive(
     }
 }
 
+/// Removes downloaded delta archives once their records and cursor are committed.
+///
+/// A leftover file does not affect the database, so a failure is reported without interrupting
+/// the synchronization of the remaining sources.
+pub fn cleanup_applied_delta_archives(paths: &[PathBuf], keep_downloads: bool) {
+    for path in paths {
+        if let Err(error) =
+            cleanup_processed_cve_archive(path, CveArchiveOwnership::Downloaded, keep_downloads)
+        {
+            eprintln!("update: warning: {error}");
+        }
+    }
+}
+
 fn latest_local_asset(kind: ReleaseAssetKind) -> Option<PathBuf> {
     let mut candidates = local_assets(kind);
     candidates.pop()
@@ -1725,7 +1792,6 @@ pub async fn apply_delta_updates_with_progress(
         CveRemoteUpdate::Deltas(assets) => assets,
     };
     let mut paths = Vec::with_capacity(assets.len());
-    let mut database_changed = false;
     let apply_result = async {
         for (published_at, asset) in assets {
             let filename = asset
@@ -1735,7 +1801,6 @@ pub async fn apply_delta_updates_with_progress(
                 .map_err(|error| format!("failed to prepare delta archive {filename}: {error}"))?;
             paths.push(path.clone());
             download_release_asset_with_progress(&asset, &path, "update", progress.clone()).await?;
-            database_changed = true;
             import_cve_zip_with_mode(
                 db.clone(),
                 "update",
@@ -1764,20 +1829,18 @@ pub async fn apply_delta_updates_with_progress(
         Ok::<(), String>(())
     }
     .await;
-    let rebuild_result = if database_changed {
-        // Each delta archive refreshed only its changed CVE projection rows while it was
-        // ingested. A global rebuild here would rescan and reindex the entire CVE corpus.
-        eprintln!("update: CVE delta search rows refreshed incrementally");
-        Ok(())
-    } else {
-        eprintln!("update: CVE data unchanged; search rebuild skipped");
-        Ok(())
-    };
-    if let Err(error) = apply_result.and(rebuild_result) {
+    if let Err(error) = apply_result {
         for path in &paths {
             let _ = std::fs::remove_file(path);
         }
         return Err(error);
+    }
+    if paths.is_empty() {
+        eprintln!("update: CVE data unchanged; search rebuild skipped");
+    } else {
+        // Each delta archive refreshed only its changed CVE projection rows while it was
+        // ingested. A global rebuild here would rescan and reindex the entire CVE corpus.
+        eprintln!("update: CVE delta search rows refreshed incrementally");
     }
     Ok(paths)
 }
@@ -1798,14 +1861,11 @@ pub async fn sync_osv_after_update(db: &SqlxDatabase, label: &str) -> Result<(),
 pub async fn sync_all_enrichment_sources_after_update(
     db: &SqlxDatabase,
     label: &str,
-    cve_changed: bool,
 ) -> Result<(), String> {
     sync_cwe_catalog(db.clone()).await?;
     sync_capec_catalog(db.clone()).await?;
     sync_osv_after_update(db, label).await?;
-    sync_risk_feeds(db.clone(), label, cve_changed)
-        .await
-        .map(|_| ())
+    sync_risk_feeds(db.clone(), label).await.map(|_| ())
 }
 
 /// Imports CVE JSON from a ZIP archive.
@@ -1922,18 +1982,19 @@ async fn import_cve_zip_with_mode(
     let storage = ZipStorage::new(asset_path.to_string_lossy().to_string())
         .map_err(|error| format!("{label}: failed to open {}: {error}", asset_path.display()))?;
     let entries = storage.entries();
-    let total_chunks = ingest_chunk_count(entries.len(), max_chunks);
+    let entries = &entries[..selected_entry_count(entries.len(), max_chunks)];
+    let total_batches = entries.len().div_ceil(CVE_IMPORT_BATCH_SIZE);
     emit_ingest_progress(
         &progress,
         label,
         asset_path,
         "importing CVE chunks",
-        total_chunks,
+        total_batches,
         0,
         0,
     );
-    eprintln!("{label}: enumerated {} CVE JSON entries", entries.len());
-    // Keep the already parsed central directory and archive handle for every chunk. Reopening a
+    eprintln!("{label}: importing {} CVE JSON entries", entries.len());
+    // Keep the already parsed central directory and archive handle for every batch. Reopening a
     // 360k-entry ZIP in Rayon task initializers repeatedly dominates decompression time.
     let storage = Arc::new(std::sync::Mutex::new(storage));
     if bulk_replace {
@@ -1941,29 +2002,28 @@ async fn import_cve_zip_with_mode(
             .await
             .map_err(|error| format!("{label}: failed to prepare CVE bulk load: {error}"))?;
     }
+    // Recorded before the first batch because batches commit independently.
+    db.set_metadata_value(RISK_FEED_RELINK_METADATA_KEY, "1")
+        .await
+        .map_err(|error| format!("{label}: failed to store risk feed state: {error}"))?;
     let mut imported = 0usize;
     let mut changed_cve_ids = Vec::new();
-    for (chunk_index, chunk) in entries.chunks(INGEST_CHUNK_SIZE).enumerate() {
-        if max_chunks.is_some_and(|maximum| chunk_index >= maximum) {
-            break;
-        }
-        let storage = storage.clone();
-        let chunk = chunk.to_vec();
-        let label = label.to_owned();
-        let reader_label = label.clone();
-        let read_started = Instant::now();
+    let mut batches = entries.chunks(CVE_IMPORT_BATCH_SIZE);
+    // Decompress one batch ahead so ZIP reading overlaps the SQLite write.
+    let mut reading = batches
+        .next()
+        .map(|batch| spawn_cve_batch_reader(&storage, batch, label));
+    let mut batch_index = 0usize;
+    while let Some(task) = reading {
+        let records = task
+            .await
+            .map_err(|error| format!("{label}: CVE ZIP reader task panicked: {error}"))??;
+        reading = batches
+            .next()
+            .map(|batch| spawn_cve_batch_reader(&storage, batch, label));
         eprintln!(
-            "{label}: reading/decompressing CVE chunk {chunk_index} ({} records)",
-            chunk.len()
-        );
-        let records = tokio::task::spawn_blocking(move || {
-            read_cve_zip_chunk(&storage, &chunk, &reader_label)
-        })
-        .await
-        .map_err(|error| format!("{label}: CVE ZIP reader task panicked: {error}"))??;
-        eprintln!(
-            "{label}: decoded CVE chunk {chunk_index} in {:?}; writing database batch",
-            read_started.elapsed()
+            "{label}: writing CVE batch {batch_index} ({} records)",
+            records.len()
         );
         let write_started = Instant::now();
         let import_result = if bulk_replace {
@@ -1974,24 +2034,34 @@ async fn import_cve_zip_with_mode(
             db.import_cve_raw_jsons_deferred_search_with_ids(records)
                 .await
         };
-        let (count, cve_ids) = import_result.map_err(|error| {
-            format!("{label}: failed to import CVE chunk {chunk_index}: {error}")
-        })?;
+        let (count, cve_ids) = match import_result {
+            Ok(result) => result,
+            Err(error) => {
+                // The reader owns the archive; let it finish so its temporary files are removed.
+                if let Some(task) = reading {
+                    let _ = task.await;
+                }
+                return Err(format!(
+                    "{label}: failed to import CVE batch {batch_index}: {error}"
+                ));
+            }
+        };
         imported += count;
         changed_cve_ids.extend(cve_ids);
         emit_ingest_progress(
             &progress,
-            &label,
+            label,
             asset_path,
             "importing CVE chunks",
-            total_chunks,
-            (chunk_index + 1).min(total_chunks),
+            total_batches,
+            batch_index + 1,
             0,
         );
         eprintln!(
-            "{label}: committed CVE chunk {chunk_index} in {:?}",
+            "{label}: committed CVE batch {batch_index} in {:?}",
             write_started.elapsed()
         );
+        batch_index += 1;
     }
     if !rebuild_after {
         if !bulk_replace {
@@ -2052,11 +2122,10 @@ async fn import_cve_zip_with_mode(
     Ok(imported)
 }
 
-fn ingest_chunk_count(entry_count: usize, max_chunks: Option<usize>) -> usize {
-    let available_chunks = entry_count.div_ceil(INGEST_CHUNK_SIZE);
-    max_chunks
-        .map(|maximum| available_chunks.min(maximum))
-        .unwrap_or(available_chunks)
+fn selected_entry_count(entry_count: usize, max_chunks: Option<usize>) -> usize {
+    max_chunks.map_or(entry_count, |maximum| {
+        entry_count.min(maximum.saturating_mul(INGEST_CHUNK_SIZE))
+    })
 }
 
 fn emit_ingest_progress(
@@ -2080,12 +2149,19 @@ fn emit_ingest_progress(
     }
 }
 
-/// Reads one CVE ZIP chunk using the access strategy matching its backing store.
-///
-/// Reads disk-backed ZIPs sequentially to preserve OS readahead.
-///
-/// In-memory archives use independent Rayon readers.
-fn read_cve_zip_chunk(
+fn spawn_cve_batch_reader(
+    storage: &Arc<std::sync::Mutex<ZipStorage>>,
+    entries: &[qanvuli_core::ingest::JsonEntry],
+    label: &str,
+) -> tokio::task::JoinHandle<Result<Vec<String>, String>> {
+    let storage = storage.clone();
+    let entries = entries.to_vec();
+    let label = label.to_owned();
+    tokio::task::spawn_blocking(move || read_cve_zip_batch(&storage, &entries, &label))
+}
+
+/// Reads one CVE ZIP batch sequentially, which preserves OS readahead for disk-backed ZIPs.
+fn read_cve_zip_batch(
     storage: &std::sync::Mutex<ZipStorage>,
     entries: &[qanvuli_core::ingest::JsonEntry],
     label: &str,
