@@ -133,6 +133,7 @@ async fn update_from_local_zip(
     )
     .await
     .map_err(|error| format!("failed to record local delta asset: {error}"))?;
+    super::common::ensure_search_indexes_after_update(db).await;
     validate_updated_database(db, progress).await?;
     eprintln!(
         "update: imported {imported} CVE record(s) from {}",

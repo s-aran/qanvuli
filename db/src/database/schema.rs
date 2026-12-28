@@ -4,6 +4,28 @@ use sqlx::{Connection, SqliteConnection};
 
 pub(crate) const SCHEMA_VERSION: i64 = 12;
 
+/// Narrow covering indexes that spare searches from reading wide rows, with their progress labels.
+///
+/// They only affect speed, so databases built before they existed remain valid without them.
+pub(crate) const OPTIONAL_SEARCH_INDEXES: [(&str, &str); 4] = [
+    (
+        "affected name index",
+        "CREATE INDEX IF NOT EXISTS idx_cve_affected_names ON cve_affected(product, package_name, vendor, collection_url, cve_db_id)",
+    ),
+    (
+        "CVSS score index",
+        "CREATE INDEX IF NOT EXISTS idx_cve_cvss_scores ON cve_cvss(cve_db_id, base_score, base_severity, version)",
+    ),
+    (
+        "EPSS score index",
+        "CREATE INDEX IF NOT EXISTS idx_epss_current_scores ON epss_current(epss DESC, percentile DESC, cve_id)",
+    ),
+    (
+        "rejected CVE index",
+        "CREATE INDEX IF NOT EXISTS idx_cve_rejected ON cve(state) WHERE state<>0",
+    ),
+];
+
 pub(crate) async fn create_package_identity_indexes(
     connection: &mut SqliteConnection,
 ) -> Result<(), sqlx::Error> {
@@ -439,6 +461,9 @@ pub(crate) async fn initialize(connection: &mut SqliteConnection) -> Result<(), 
     .execute(&mut *transaction)
     .await?;
     create_package_identity_indexes(&mut transaction).await?;
+    for (_, statement) in OPTIONAL_SEARCH_INDEXES {
+        sqlx::raw_sql(statement).execute(&mut *transaction).await?;
+    }
     transaction.commit().await?;
     Ok(())
 }

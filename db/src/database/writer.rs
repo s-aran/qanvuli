@@ -3,9 +3,10 @@
 use super::maintenance::{
     check_cve_search_full, check_foreign_key_integrity, check_osv_search_full,
     check_required_schema, check_search_integrity_quick, check_sqlite_integrity,
-    check_sqlite_quick, finish_cve_bulk_load, finish_cve_bulk_load_with_index_signal,
-    finish_osv_bulk_load, prepare_cve_bulk_load, prepare_osv_bulk_load, rebuild_cve_search,
-    rebuild_osv_search, rebuild_search, refresh_cve_search_for_ids,
+    check_sqlite_quick, ensure_search_indexes, finish_cve_bulk_load,
+    finish_cve_bulk_load_with_index_signal, finish_osv_bulk_load, prepare_cve_bulk_load,
+    prepare_osv_bulk_load, rebuild_cve_search, rebuild_osv_search, rebuild_search,
+    refresh_cve_search_for_ids,
 };
 use super::schema;
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
@@ -201,6 +202,11 @@ impl SqliteWriter {
     pub(crate) async fn rebuild_search(&self) -> Result<(), sqlx::Error> {
         let mut connection = self.connection.lock().await;
         rebuild_search(&mut connection).await
+    }
+
+    pub(crate) async fn ensure_search_indexes(&self) -> Result<(), sqlx::Error> {
+        let mut connection = self.connection.lock().await;
+        ensure_search_indexes(&mut connection).await
     }
 
     pub(crate) async fn rebuild_cve_search(&self) -> Result<(), sqlx::Error> {

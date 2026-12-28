@@ -168,6 +168,8 @@ qanvuli db rebuild-search
 
 `db check` validates the schema and bounded search sentinels. `--scan` adds SQLite, foreign-key, FTS, and projection checks. `--full` runs the most expensive integrity scans.
 
+`db rebuild-search` rebuilds the full-text projections. Both this command and `update` also add search indexes that a database created by an earlier version lacks. Searches work without them, but product, package, CVSS, and EPSS searches and result totals are much faster with them. Databases newly created by `init` already have them.
+
 Rebuild cross-source identifier links from imported OSV relations:
 
 ```bash

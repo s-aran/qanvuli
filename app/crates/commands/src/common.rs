@@ -1736,6 +1736,14 @@ pub async fn apply_delta_updates(
     apply_delta_updates_with_progress(db, zip, max_chunks, None).await
 }
 
+/// Adds search indexes introduced after the database was built. They only affect speed, so a
+/// failure, such as a full disk, must not fail an update whose data is already stored.
+pub(crate) async fn ensure_search_indexes_after_update(db: &SqlxDatabase) {
+    if let Err(error) = db.ensure_search_indexes().await {
+        eprintln!("update: search indexes were not added; searches may be slow: {error}");
+    }
+}
+
 /// Applies local or downloaded CVE deltas and optionally reports import progress.
 pub async fn apply_delta_updates_with_progress(
     db: &SqlxDatabase,
@@ -1765,6 +1773,7 @@ pub async fn apply_delta_updates_with_progress(
         )
         .await
         .map_err(|error| format!("failed to record local delta asset: {error}"))?;
+        ensure_search_indexes_after_update(db).await;
         return Ok(vec![path]);
     }
 
@@ -1842,6 +1851,7 @@ pub async fn apply_delta_updates_with_progress(
         // ingested. A global rebuild here would rescan and reindex the entire CVE corpus.
         eprintln!("update: CVE delta search rows refreshed incrementally");
     }
+    ensure_search_indexes_after_update(db).await;
     Ok(paths)
 }
 

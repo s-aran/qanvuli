@@ -28,7 +28,7 @@ use qanvuli_models::osv::OsvAdvisory;
 use qanvuli_models::ssvc::SsvcAssessment;
 use rayon::prelude::*;
 use serde_json::Value;
-use sqlx::{Acquire, QueryBuilder, Row, Sqlite};
+use sqlx::{Acquire, QueryBuilder, Row, Sqlite, SqliteConnection};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod cve;
@@ -246,7 +246,7 @@ fn package_status_rank(status: &str) -> u8 {
 }
 /// Above this FTS candidate count, walking the published-date index can stop at the requested
 /// page and is substantially cheaper than sorting every FTS match.
-const FTS_PUBLISHED_INDEX_MIN_CANDIDATES: i64 = 128;
+const FTS_PUBLISHED_INDEX_MIN_CANDIDATES: usize = 128;
 
 type BatchedCvssRow = (
     i64,

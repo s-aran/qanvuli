@@ -19,13 +19,15 @@ impl SqlxDatabase {
             .with_connection(|connection| {
                 Box::pin(async move {
                     let rows: Vec<SqlxCveSummary> = sqlx::query_as(
-                        "SELECT DISTINCT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve c JOIN cve_affected a ON a.cve_db_id=c.id WHERE (? OR c.state=0) AND (? IS NULL OR a.vendor LIKE '%' || ? || '%') AND (a.product LIKE '%' || ? || '%' OR a.package_name LIKE '%' || ? || '%') AND (? IS NULL OR c.published_at>=?) AND (? IS NULL OR c.updated_at>=?) ORDER BY c.published_at DESC, c.cve_id DESC LIMIT ? OFFSET ?",
+                        // The publication index yields this order, so the walk stops once the page
+                        // is full and reads `cve` rows only for matching components.
+                        "SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve AS c INDEXED BY idx_cve_published_at_cve_id WHERE c.id IN (SELECT a.cve_db_id FROM cve_affected AS a WHERE (? IS NULL OR a.vendor LIKE '%' || ? || '%') AND (a.product LIKE '%' || ? || '%' OR a.package_name LIKE '%' || ? || '%')) AND (? OR c.state=0) AND (? IS NULL OR c.published_at>=?) AND (? IS NULL OR c.updated_at>=?) ORDER BY c.published_at DESC, c.cve_id DESC LIMIT ? OFFSET ?",
                     )
+                    .bind(&vendor)
+                    .bind(&vendor)
+                    .bind(&component)
+                    .bind(&component)
                     .bind(include_rejected)
-                    .bind(&vendor)
-                    .bind(&vendor)
-                    .bind(&component)
-                    .bind(&component)
                     .bind(&published_since)
                     .bind(&published_since)
                     .bind(&updated_since)
@@ -532,8 +534,9 @@ fn cve_package_candidates_sql() -> String {
         "COALESCE(NULLIF(affected.package_name, ''), affected.product)",
     );
     let input_name = sql_normalized_cve_component_name("json_extract(value, '$.package')");
-    // Schema 12 has no index for this CVE normalization. Test membership in the
-    // whole input set once per affected row, rather than once per input package.
+    // No index stores this CVE normalization. Test membership in the whole input set
+    // once per affected name, rather than once per input package. The optional name
+    // index covers this scan, so it does not read the wide affected rows.
     // Materialize only matching IDs/names; read large JSON payloads afterwards.
     // Joining back to input preserves duplicate queries and their original order.
     format!(

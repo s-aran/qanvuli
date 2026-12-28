@@ -60,6 +60,12 @@ impl SqlxDatabase {
         self.writer.close().await
     }
 
+    /// Adds the optional indexes that keep searches from reading wide rows. Existing databases can
+    /// acquire these without a rebuild.
+    pub async fn ensure_search_indexes(&self) -> Result<(), sqlx::Error> {
+        self.writer.ensure_search_indexes().await
+    }
+
     pub async fn rebuild_search(&self) -> Result<(), sqlx::Error> {
         self.writer.rebuild_search().await
     }

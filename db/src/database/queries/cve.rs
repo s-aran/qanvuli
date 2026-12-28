@@ -132,7 +132,7 @@ impl SqlxDatabase {
                     }
 
                     let cvss: Vec<CompatCvssRow> = sqlx::query_as(
-                        "SELECT cve_db_id, version, base_score, base_severity, vector_string, source FROM cve_cvss WHERE cve_db_id IN (SELECT value FROM json_each(?)) ORDER BY cve_db_id, base_score DESC, version",
+                        "SELECT cve_db_id, version, base_score, base_severity, vector_string, source FROM cve_cvss WHERE cve_db_id IN (SELECT value FROM json_each(?)) ORDER BY cve_db_id, base_score DESC, version, id",
                     )
                     .bind(&db_ids_json)
                     .fetch_all(&mut *connection)
@@ -214,16 +214,12 @@ impl SqlxDatabase {
         limit: u64,
         offset: u64,
     ) -> Result<Vec<CveSummary>, sqlx::Error> {
-        let Some(query) = crate::database::search::fts_query(query) else {
-            return Ok(Vec::new());
-        };
-        let include_rejected = include_rejected(scope);
-        self.writer.with_connection(|connection| Box::pin(async move {
-            let rows = sqlx::query_as("SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve_summary_fts f JOIN cve c ON c.cve_id=f.cve_id WHERE cve_summary_fts MATCH ? AND (? OR c.state=0) ORDER BY bm25(cve_summary_fts), c.published_at DESC, c.cve_id LIMIT ? OFFSET ?")
-                .bind(query).bind(include_rejected).bind(limit as i64).bind(offset as i64)
-                .fetch_all(connection).await?;
-            Ok(rows.into_iter().map(summary).collect())
-        })).await
+        Ok(self
+            .search_cves_free_text(query, include_rejected(scope), limit as i64, offset as i64)
+            .await?
+            .into_iter()
+            .map(summary)
+            .collect())
     }
 
     pub async fn cve_summaries_by_ids_with_state_scope(
@@ -508,11 +504,15 @@ impl SqlxDatabase {
         query: &str,
         scope: CveStateScope,
     ) -> Result<u64, sqlx::Error> {
-        let Some(query) = crate::database::search::fts_query(query) else {
+        if crate::database::search::fts_query(query).is_none() {
             return Ok(0);
+        }
+        let filters = SqlxCveSearch {
+            text: Some(query.to_owned()),
+            ..Default::default()
         };
-        let include = include_rejected(scope);
-        self.writer.with_connection(|c| Box::pin(async move { let n:i64=sqlx::query_scalar("SELECT COUNT(*) FROM cve_summary_fts f JOIN cve c ON c.cve_id=f.cve_id WHERE cve_summary_fts MATCH ? AND (? OR c.state=0)").bind(query).bind(include).fetch_one(c).await?; Ok(n as u64) })).await
+        self.count_cves_advanced_with_kev(filters, include_rejected(scope), false)
+            .await
     }
 
     pub async fn count_cve_summaries_by_vendor_product_with_state_scope(
@@ -523,8 +523,8 @@ impl SqlxDatabase {
     ) -> Result<u64, sqlx::Error> {
         let vendor = vendor.map(|v| format!("%{v}%"));
         let product = product.map(|v| format!("%{v}%"));
-        let include = include_rejected(scope);
-        self.writer.with_connection(|c| Box::pin(async move { let n:i64=sqlx::query_scalar("SELECT COUNT(DISTINCT c.id) FROM cve c JOIN cve_affected a ON a.cve_db_id=c.id WHERE (? OR c.state=0) AND (? IS NULL OR a.vendor LIKE ?) AND (? IS NULL OR a.product LIKE ? OR a.package_name LIKE ?)").bind(include).bind(&vendor).bind(&vendor).bind(&product).bind(&product).bind(&product).fetch_one(c).await?; Ok(n as u64) })).await
+        self.count_cves_by_affected(vendor, product, include_rejected(scope))
+            .await
     }
 
     pub async fn count_cve_summaries_by_cwe_with_state_scope(
@@ -545,9 +545,12 @@ impl SqlxDatabase {
         if ids.is_empty() {
             return Ok(0);
         }
-        let json = serde_json::to_string(&ids).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-        let include = include_rejected(scope);
-        self.writer.with_connection(|c| Box::pin(async move { let n:i64=sqlx::query_scalar("SELECT COUNT(DISTINCT c.id) FROM cve c JOIN cve_cwe w ON w.cve_db_id=c.id WHERE w.cwe_id IN (SELECT value FROM json_each(?)) AND (? OR c.state=0)").bind(json).bind(include).fetch_one(c).await?; Ok(n as u64) })).await
+        let filters = SqlxCveSearch {
+            cwe_ids: ids.iter().map(|id| format!("CWE-{id}")).collect(),
+            ..Default::default()
+        };
+        self.count_cves_advanced_with_kev(filters, include_rejected(scope), false)
+            .await
     }
 
     pub async fn count_cve_summaries_by_cve_id_prefix_with_state_scope(
@@ -555,21 +558,11 @@ impl SqlxDatabase {
         prefix: &str,
         scope: CveStateScope,
     ) -> Result<u64, sqlx::Error> {
-        let prefix = format!("{}%", prefix.trim());
-        let include = include_rejected(scope);
-        self.writer
-            .with_connection(|c| {
-                Box::pin(async move {
-                    let n: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM cve WHERE cve_id LIKE ? AND (? OR state=0)",
-                    )
-                    .bind(prefix)
-                    .bind(include)
-                    .fetch_one(c)
-                    .await?;
-                    Ok(n as u64)
-                })
-            })
+        let filters = SqlxCveSearch {
+            cve_id_prefix: Some(prefix.to_owned()),
+            ..Default::default()
+        };
+        self.count_cves_advanced_with_kev(filters, include_rejected(scope), false)
             .await
     }
 

@@ -133,6 +133,9 @@ pub(crate) async fn prepare_cve_bulk_load(
         DROP INDEX IF EXISTS idx_cve_cvss_severity_score;
         DROP INDEX IF EXISTS idx_cve_affected_cve_db_id;
         DROP INDEX IF EXISTS idx_cve_affected_vendor_product_cve_db_id;
+        DROP INDEX IF EXISTS idx_cve_affected_names;
+        DROP INDEX IF EXISTS idx_cve_cvss_scores;
+        DROP INDEX IF EXISTS idx_cve_rejected;
         DROP INDEX IF EXISTS idx_cve_cwe_cwe_id_cve_db_id;
         "#,
     )
@@ -192,6 +195,7 @@ pub(crate) async fn finish_cve_bulk_load_with_index_signal(
     ] {
         run_timed_stage(connection, label, sql).await?;
     }
+    ensure_search_indexes(connection).await?;
     rebuild_cve_search(connection).await?;
     for (label, sql) in [
         (
@@ -337,8 +341,19 @@ pub(crate) async fn finish_osv_bulk_load(
     Ok(())
 }
 
+/// Creates the optional search indexes that a database built by an earlier version lacks.
+pub(crate) async fn ensure_search_indexes(
+    connection: &mut SqliteConnection,
+) -> Result<(), sqlx::Error> {
+    for (label, sql) in super::schema::OPTIONAL_SEARCH_INDEXES {
+        run_timed_stage(connection, label, sql).await?;
+    }
+    Ok(())
+}
+
 /// Rebuilds every SQLx-owned external-content FTS5 index on one writer connection.
 pub(crate) async fn rebuild_search(connection: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    ensure_search_indexes(connection).await?;
     rebuild_cve_search(connection).await?;
     rebuild_osv_search(connection).await
 }
