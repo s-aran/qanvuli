@@ -239,7 +239,7 @@ impl SqlxDatabase {
             // matches, so the affected FTS projection can still produce the page when it contains
             // enough high-rank matches.
             if let Some(product_fts) = product_fts
-                && !has_index(&mut *connection, "idx_cve_affected_names").await?
+                && !has_index(&mut *connection, AFFECTED_NAMES_INDEX).await?
             {
                 let fast: Vec<SqlxCveSummary> = sqlx::query_as("SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve_affected_summary_fts AS fts CROSS JOIN cve AS c ON c.id=fts.rowid JOIN cve_affected AS affected ON affected.cve_db_id=c.id WHERE cve_affected_summary_fts MATCH ? AND (? OR c.state=0) AND (? OR COALESCE(affected.collection_url, '') NOT LIKE '%wordpress.org%') AND (? IS NULL OR CASE WHEN ? THEN affected.vendor=? ELSE affected.vendor LIKE ? END) AND (? IS NULL OR CASE WHEN ? THEN (affected.product=? OR affected.package_name=?) ELSE (affected.product LIKE ? OR affected.package_name LIKE ?) END) GROUP BY c.id HAVING MIN(CASE WHEN ? IS NULL THEN 0 WHEN affected.product=? OR affected.package_name=? THEN 0 WHEN affected.product LIKE ? || ' %' OR affected.product LIKE '% ' || ? OR affected.product LIKE ? || '-%' OR affected.product LIKE '%-' || ? OR affected.package_name LIKE ? || ' %' OR affected.package_name LIKE '% ' || ? OR affected.package_name LIKE ? || '-%' OR affected.package_name LIKE '%-' || ? THEN 1 ELSE 2 END) < 2 ORDER BY MIN(CASE WHEN ? IS NULL THEN 0 WHEN affected.product=? OR affected.package_name=? THEN 0 WHEN affected.product LIKE ? || ' %' OR affected.product LIKE '% ' || ? OR affected.product LIKE ? || '-%' OR affected.product LIKE '%-' || ? OR affected.package_name LIKE ? || ' %' OR affected.package_name LIKE '% ' || ? OR affected.package_name LIKE ? || '-%' OR affected.package_name LIKE '%-' || ? THEN 1 ELSE 2 END), c.updated_at DESC, c.cve_id DESC LIMIT ? OFFSET ?")
                     .bind(product_fts)
@@ -260,7 +260,8 @@ impl SqlxDatabase {
             query.push("SELECT affected.cve_db_id AS id, MIN(");
             push_product_rank(&mut query, product_rank.as_deref());
             query.push(") AS rank");
-            push_affected_source(&mut query, vendor.as_deref(), exact, exclude_wordpress_collection);
+            let names = optional_index_hint(&mut *connection, AFFECTED_NAMES_INDEX).await?;
+            push_affected_source(&mut query, names, vendor.as_deref(), exact, exclude_wordpress_collection);
             if let Some(product) = &product {
                 let operator = if exact { "=" } else { " LIKE " };
                 query
@@ -302,8 +303,10 @@ impl SqlxDatabase {
                 Box::pin(async move {
                     let mut query = start_ranked_page(&mut *connection, CveDriver::Updated).await?;
                     query.push("SELECT affected.cve_db_id AS id, 0 AS rank");
+                    let names = optional_index_hint(&mut *connection, AFFECTED_NAMES_INDEX).await?;
                     push_affected_source(
                         &mut query,
+                        names,
                         vendor.as_deref(),
                         vendor_exact,
                         exclude_wordpress_collection,
@@ -345,7 +348,8 @@ impl SqlxDatabase {
                     let mut query = QueryBuilder::<Sqlite>::new(
                         "SELECT COUNT(*) FROM (SELECT affected.cve_db_id AS id",
                     );
-                    push_affected_source(&mut query, vendor_like.as_deref(), false, false);
+                    let names = optional_index_hint(&mut *connection, AFFECTED_NAMES_INDEX).await?;
+                    push_affected_source(&mut query, names, vendor_like.as_deref(), false, false);
                     if let Some(product) = product_like {
                         query
                             .push(" AND (affected.product LIKE ")
@@ -381,9 +385,10 @@ impl SqlxDatabase {
             .with_connection(|connection| {
                 Box::pin(async move {
                     let mut query = start_ranked_page(&mut *connection, CveDriver::Updated).await?;
-                    query.push(
-                        "SELECT cvss.cve_db_id AS id, -MAX(cvss.base_score) AS rank FROM cve_cvss AS cvss WHERE 1=1",
-                    );
+                    query
+                        .push("SELECT cvss.cve_db_id AS id, -MAX(cvss.base_score) AS rank FROM cve_cvss AS cvss")
+                        .push(optional_index_hint(&mut *connection, "idx_cve_cvss_scores").await?)
+                        .push(" WHERE 1=1");
                     for (condition, score) in [
                         (" AND cvss.base_score >= ", options.min_score),
                         (" AND cvss.base_score <= ", options.max_score),
@@ -1503,15 +1508,20 @@ pub(super) fn push_ranked_page_end(
         .push_bind(offset.max(0));
 }
 
-/// Appends the affected rows that pass the vendor and collection filters. Only requested columns
-/// are named, so SQLite can answer from the narrowest index that holds them.
+/// Appends the affected rows that pass the vendor and collection filters. `names_hint` comes from
+/// [`optional_index_hint`]; an exact vendor is better served by a seek in the vendor index.
 fn push_affected_source(
     query: &mut QueryBuilder<Sqlite>,
+    names_hint: String,
     vendor: Option<&str>,
     vendor_exact: bool,
     exclude_wordpress_collection: bool,
 ) {
-    query.push(" FROM cve_affected AS affected WHERE 1=1");
+    query.push(" FROM cve_affected AS affected");
+    if vendor.is_none() || !vendor_exact {
+        query.push(names_hint);
+    }
+    query.push(" WHERE 1=1");
     if let Some(vendor) = vendor {
         query
             .push(if vendor_exact {
@@ -1555,6 +1565,24 @@ fn push_product_rank(query: &mut QueryBuilder<Sqlite>, product: Option<&str>) {
         }
     }
     query.push(" THEN 1 ELSE 2 END");
+}
+
+pub(super) const AFFECTED_NAMES_INDEX: &str = "idx_cve_affected_names";
+
+/// Returns an `INDEXED BY` clause for an optional covering index, or nothing when it is missing.
+///
+/// The clause is needed because SQLite estimates a scan of an analyzed table as cheaper than a
+/// scan of a covering index with several text columns. It does not know that `raw_json` makes the
+/// table rows many times wider.
+pub(super) async fn optional_index_hint(
+    connection: &mut SqliteConnection,
+    name: &str,
+) -> Result<String, sqlx::Error> {
+    Ok(if has_index(connection, name).await? {
+        format!(" INDEXED BY {name}")
+    } else {
+        String::new()
+    })
 }
 
 /// Whether an optional index exists. Databases built before it was introduced remain valid.

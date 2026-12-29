@@ -40,6 +40,8 @@ mod package;
 mod ssvc;
 
 #[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
 mod tests;
 
 /// Maximum number of caller package queries encoded in one SQLite JSON input.
