@@ -28,12 +28,19 @@ fn github_token() -> Option<String> {
 }
 
 fn github_client() -> Result<Arc<octocrab::Octocrab>, octocrab::Error> {
-    match github_token() {
+    github_client_with_token(github_token())
+}
+
+fn github_client_with_token(
+    token: Option<String>,
+) -> Result<Arc<octocrab::Octocrab>, octocrab::Error> {
+    // Each TUI task owns its runtime. A global client would outlive its buffer worker.
+    match token {
         Some(token) => octocrab::Octocrab::builder()
             .personal_token(token)
             .build()
             .map(Arc::new),
-        None => Ok(octocrab::instance()),
+        None => octocrab::Octocrab::builder().build().map(Arc::new),
     }
 }
 
@@ -121,16 +128,20 @@ impl GitHubReleaseFile {
             .await?
             .error_for_status()?;
         let mut file = std::fs::File::create(path)?;
-        let mut written = 0_u64;
-        while let Some(chunk) = response.chunk().await? {
-            file.write_all(&chunk)?;
-            written += chunk.len() as u64;
-            if let Some(progress) = &progress {
-                progress(written);
+        let result = async {
+            let mut written = 0_u64;
+            while let Some(chunk) = response.chunk().await? {
+                file.write_all(&chunk)?;
+                written += chunk.len() as u64;
+                if let Some(progress) = &progress {
+                    progress(written);
+                }
             }
+            file.flush()?;
+            Ok(())
         }
-        file.flush()?;
-        Ok(())
+        .await;
+        discard_partial_download(path, result)
     }
 
     /// Downloads an immutable asset with independent HTTP/1.1 range requests.
@@ -235,10 +246,12 @@ impl GitHubReleaseFile {
             .headers(download_headers(&self.url)?)
             .send()?
             .error_for_status()?;
+        let path = path.as_ref();
         let mut file = std::fs::File::create(path)?;
-        std::io::copy(&mut response, &mut file)?;
-        file.flush()?;
-        Ok(())
+        let result = std::io::copy(&mut response, &mut file)
+            .and_then(|_| file.flush())
+            .map_err(Into::into);
+        discard_partial_download(path, result)
     }
 
     pub async fn download_to_default_path(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -262,6 +275,18 @@ impl GitHubReleaseFile {
         }
         self.download_to_blocking(filename)
     }
+}
+
+/// Removes the output of a failed download so a truncated archive is never mistaken for a
+/// complete one.
+fn discard_partial_download(
+    path: &Path,
+    result: Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -543,6 +568,20 @@ fn release_items_to_sorted_releases(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_clients_are_independent_across_tui_runtimes() {
+        let create_client = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async { github_client_with_token(None).unwrap() })
+        };
+        let first = create_client();
+        let second = create_client();
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
 
     #[test]
     fn authenticates_only_https_github_downloads() {

@@ -25,17 +25,22 @@ use qanvuli_models::cwe::enumeration::RelatedNature;
 use qanvuli_models::epss::EpssCurrentCsv;
 use qanvuli_models::kev::KevCatalog;
 use qanvuli_models::osv::OsvAdvisory;
+use qanvuli_models::ssvc::SsvcAssessment;
 use rayon::prelude::*;
 use serde_json::Value;
-use sqlx::{Acquire, QueryBuilder, Row, Sqlite};
+use sqlx::{Acquire, QueryBuilder, Row, Sqlite, SqliteConnection};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod cve;
+mod cve_filter;
 mod maintenance;
 mod osv;
+pub(super) mod osv_query;
 mod package;
 mod ssvc;
 
+#[cfg(test)]
+mod plan_tests;
 #[cfg(test)]
 mod tests;
 
@@ -243,9 +248,8 @@ fn package_status_rank(status: &str) -> u8 {
 }
 /// Above this FTS candidate count, walking the published-date index can stop at the requested
 /// page and is substantially cheaper than sorting every FTS match.
-const FTS_PUBLISHED_INDEX_MIN_CANDIDATES: i64 = 128;
+const FTS_PUBLISHED_INDEX_MIN_CANDIDATES: usize = 128;
 
-type AffectedRow = (i64, Option<String>, Option<String>, Option<String>, String);
 type BatchedCvssRow = (
     i64,
     String,
@@ -269,6 +273,7 @@ type BatchedOsvRow = (
     String,
     Option<String>,
     String,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -520,16 +525,18 @@ impl OsvImportStats {
     }
 }
 
-type CvssInput = (
-    i64,
-    String,
-    Option<f64>,
-    Option<String>,
-    Option<String>,
-    String,
-);
+/// One CVE reduced to the rows it writes, so its JSON DOM can be dropped before the write.
+struct CveBatchInput {
+    parent: CveParentInput,
+    cvss: Vec<CvssInput>,
+    /// CWE number and its description, in document order.
+    cwes: Vec<(i64, Option<String>)>,
+    affected: Vec<AffectedInput>,
+    ssvc: Vec<SsvcAssessment>,
+}
+
+type CvssInput = (String, Option<f64>, Option<String>, Option<String>, String);
 type AffectedInput = (
-    i64,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -912,6 +919,12 @@ async fn rebuild_osv_identifier_edges(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     now: &str,
 ) -> Result<(), sqlx::Error> {
+    // Only alias edges are derived from `osv_aliases`; upstream/related edges stay untouched.
+    sqlx::query(
+        "DELETE FROM vulnerability_identifier_edges WHERE source='OSV' AND relation_type='alias'",
+    )
+    .execute(&mut **transaction)
+    .await?;
     let relations: Vec<(String, String)> =
         sqlx::query_as("SELECT osv_id, alias_id FROM osv_aliases ORDER BY osv_id, alias_id")
             .fetch_all(&mut **transaction)

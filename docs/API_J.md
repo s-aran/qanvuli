@@ -460,6 +460,8 @@ DB ハンドルは、次の4種類のデータに対して、複数レベルの�
 | `commit()` | 正常に設置できた後で、バックアップを削除します。 |
 | `backup_path()` | 生成されたバックアップのパスを確認します。 |
 | `recover_interrupted_replacement(target)` | 範囲を限定した復旧規則を実行し、`RecoveryAction` を返します。 |
+| `sqlite_database_path(url)` | SQLite URL が開くファイルのパスを返します。インメモリーの URL と無効な URL では `None` を返します。 |
+| `sqlite_database_url(path)` | ファイルを作成して開く SQLite URL を組み立てます。URL で特別な意味を持つ文字はエンコードします。 |
 | `remove_sqlite_database_files(path)` | SQLite のメインファイルと WAL、SHM、journal のサイドカーファイルを削除します。 |
 | `remove_interrupted_replacement_candidates(target)` | qanvuli の命名規則に沿う置換候補を削除します。別のプロセスが所有している可能性があるため、呼び出し側で利用者の確認が必要です。 |
 

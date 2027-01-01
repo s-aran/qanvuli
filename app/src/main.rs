@@ -1,7 +1,7 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use qanvuli_app_commands::common::{
-    IngestProgress, IngestProgressCallback, default_db_connection_string,
+    IngestProgress, IngestProgressCallback, default_db_connection_string, set_pretty_json,
 };
 use std::ffi::OsString;
 use std::io::IsTerminal;
@@ -23,7 +23,7 @@ fn run() -> Result<(), String> {
         print_version();
         return Ok(());
     }
-    let _pretty = cli.pretty;
+    set_pretty_json(cli.pretty);
 
     let db_url = cli.db_url()?;
     let command = cli.command.unwrap_or(Command::Help);
@@ -50,34 +50,22 @@ fn run() -> Result<(), String> {
             Command::Help => Ok(()),
             Command::Init(args) => {
                 if args.use_progress() {
-                    let display = CliProgress::new("init", args.download_targets());
-                    let silence = qanvuli_utils::logging::suppress();
-                    let result = qanvuli_app_commands::init::run_with_cli_progress(
-                        &db_url,
-                        args,
-                        display.callback(),
-                    )
-                    .await;
-                    drop(silence);
-                    display.finish(&result);
-                    result
+                    let targets = args.download_targets();
+                    with_cli_progress("init", targets, |progress| {
+                        qanvuli_app_commands::init::run_with_cli_progress(&db_url, args, progress)
+                    })
+                    .await
                 } else {
                     qanvuli_app_commands::init::run(&db_url, args).await
                 }
             }
             Command::Update(args) => {
                 if args.use_progress() {
-                    let display = CliProgress::new("update", args.download_targets());
-                    let silence = qanvuli_utils::logging::suppress();
-                    let result = qanvuli_app_commands::update::run_with_cli_progress(
-                        &db_url,
-                        args,
-                        display.callback(),
-                    )
-                    .await;
-                    drop(silence);
-                    display.finish(&result);
-                    result
+                    let targets = args.download_targets();
+                    with_cli_progress("update", targets, |progress| {
+                        qanvuli_app_commands::update::run_with_cli_progress(&db_url, args, progress)
+                    })
+                    .await
                 } else {
                     qanvuli_app_commands::update::run(&db_url, args).await
                 }
@@ -97,6 +85,23 @@ fn run() -> Result<(), String> {
             Command::Mcp => Ok(()),
         }
     })
+}
+
+/// Runs a long operation behind a progress display with ordinary logging silenced.
+async fn with_cli_progress<F>(
+    operation: &'static str,
+    download_targets: Vec<String>,
+    run: impl FnOnce(IngestProgressCallback) -> F,
+) -> Result<(), String>
+where
+    F: Future<Output = Result<(), String>>,
+{
+    let display = CliProgress::new(operation, download_targets);
+    let silence = qanvuli_utils::logging::suppress();
+    let result = run(display.callback()).await;
+    drop(silence);
+    display.finish(&result);
+    result
 }
 
 struct CliProgress {

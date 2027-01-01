@@ -103,7 +103,7 @@ pub async fn sync_cwe_catalog(db: SqlxDatabase) -> Result<(), String> {
         Some(download) => download,
         None => {
             let errors = download_errors.join("; ");
-            if let Some(path) = local_cwe_catalog_path(&catalog_file.name) {
+            if let Some(path) = local_catalog_path(&catalog_file.name) {
                 eprintln!(
                     "cwe: remote update unavailable ({errors}); loading existing local catalog {}",
                     path.display()
@@ -146,18 +146,6 @@ async fn import_cwe_catalog(db: SqlxDatabase, path: &Path) -> Result<usize, Stri
         .await
         .map_err(|error| format!("failed to write CWE storage metadata: {error}"))?;
     Ok(count)
-}
-
-fn local_cwe_catalog_path(filename: &str) -> Option<PathBuf> {
-    let current_dir_path = PathBuf::from(filename);
-    if current_dir_path.exists() {
-        return Some(current_dir_path);
-    }
-
-    let executable_path = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|parent| parent.join(filename)));
-    executable_path.filter(|path| path.exists())
 }
 
 pub async fn sync_capec_catalog(db: SqlxDatabase) -> Result<(), String> {
@@ -271,6 +259,7 @@ async fn store_capec_download_metadata(
         .map_err(|error| format!("failed to write CAPEC hash: {error}"))
 }
 
+/// Finds a user-provided catalog in the working directory or beside the executable.
 fn local_catalog_path(filename: &str) -> Option<PathBuf> {
     let current = PathBuf::from(filename);
     if current.exists() {

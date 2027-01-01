@@ -55,9 +55,15 @@ impl SqlxDatabase {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Closes the writer before database replacement.
     pub async fn close(self) -> Result<(), sqlx::Error> {
         self.writer.close().await
+    }
+
+    /// Adds the optional indexes that keep searches from reading wide rows. Existing databases can
+    /// acquire these without a rebuild.
+    pub async fn ensure_search_indexes(&self) -> Result<(), sqlx::Error> {
+        self.writer.ensure_search_indexes().await
     }
 
     pub async fn rebuild_search(&self) -> Result<(), sqlx::Error> {
@@ -80,9 +86,27 @@ impl SqlxDatabase {
         self.writer.rebuild_osv_search().await
     }
 
+    /// Runs rebuild osv search within the caller's synchronization deadline.
+    pub async fn rebuild_osv_search_before(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), sqlx::Error> {
+        self.writer.rebuild_osv_search_before(deadline).await
+    }
+
     /// Verifies schema plus a fixed number of indexed search-projection sentinels.
     pub async fn check_search_integrity_quick(&self) -> Result<(), sqlx::Error> {
         self.writer.check_search_integrity_quick().await
+    }
+
+    /// Runs check search integrity quick within the caller's synchronization deadline.
+    pub async fn check_search_integrity_quick_before(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), sqlx::Error> {
+        self.writer
+            .check_search_integrity_quick_before(deadline)
+            .await
     }
 
     /// Verifies schema shape/version without requiring derived search data to be healthy.
@@ -115,6 +139,14 @@ impl SqlxDatabase {
 
     pub async fn finish_osv_bulk_load(&self) -> Result<(), sqlx::Error> {
         self.writer.finish_osv_bulk_load().await
+    }
+
+    /// Runs finish osv bulk load within the caller's synchronization deadline.
+    pub async fn finish_osv_bulk_load_before(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), sqlx::Error> {
+        self.writer.finish_osv_bulk_load_before(deadline).await
     }
 
     /// Rebuilds identifier edges from normalized OSV relations.
@@ -173,7 +205,7 @@ impl SqlxDatabase {
         schema::SCHEMA_VERSION
     }
 
-    /// Finds a CVE by its public identifier.
+    /// Atomically replaces the current KEV snapshot.
     pub async fn import_kev_json(&self, raw_json: String) -> Result<usize, sqlx::Error> {
         Ok(self.import_kev_json_with_status(raw_json, true).await?.0)
     }
@@ -212,6 +244,8 @@ impl SqlxDatabase {
                 .execute(&mut *transaction).await?;
             let raw_record_id: i64 = sqlx::query_scalar("SELECT id FROM kev_raw_records WHERE record_id=?")
                 .bind(&catalog.catalog_version).fetch_one(&mut *transaction).await?;
+            // The catalog is a complete snapshot: entries CISA withdrew must not stay listed.
+            sqlx::query("DELETE FROM kev_entries").execute(&mut *transaction).await?;
             for entry in catalog.vulnerabilities {
                 sqlx::query("INSERT INTO kev_entries (cve_id, raw_record_id, vendor_project, product, vulnerability_name, date_added, short_description, required_action, due_date, known_ransomware_campaign_use, notes, fetched_at) SELECT cve_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM cve WHERE cve_id=? ON CONFLICT(cve_id) DO UPDATE SET raw_record_id=excluded.raw_record_id, vendor_project=excluded.vendor_project, product=excluded.product, vulnerability_name=excluded.vulnerability_name, date_added=excluded.date_added, short_description=excluded.short_description, required_action=excluded.required_action, due_date=excluded.due_date, known_ransomware_campaign_use=excluded.known_ransomware_campaign_use, notes=excluded.notes, fetched_at=excluded.fetched_at")
                     .bind(raw_record_id)

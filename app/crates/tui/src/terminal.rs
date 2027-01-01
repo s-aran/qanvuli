@@ -26,12 +26,19 @@ pub(super) struct TerminalGuard {
 impl TerminalGuard {
     pub(super) fn enter() -> Result<Self, String> {
         enable_raw_mode().map_err(|err| format!("failed to enable raw mode: {err}"))?;
+        // No guard exists yet, so a failure here must restore the user's terminal itself.
+        Self::enter_alternate_screen().inspect_err(|_| {
+            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            let _ = disable_raw_mode();
+        })
+    }
+
+    fn enter_alternate_screen() -> Result<Self, String> {
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen)
             .map_err(|err| format!("failed to enter alternate screen: {err}"))?;
-        let backend = CrosstermBackend::new(stdout);
-        let terminal =
-            Terminal::new(backend).map_err(|err| format!("failed to init TUI: {err}"))?;
+        let terminal = Terminal::new(CrosstermBackend::new(stdout))
+            .map_err(|err| format!("failed to init TUI: {err}"))?;
         Ok(Self {
             terminal,
             active: true,

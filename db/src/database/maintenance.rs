@@ -1,6 +1,6 @@
 //! SQLite maintenance and integrity checks for SQLx-owned connections.
 
-use sqlx::{Connection, QueryBuilder, Row, Sqlite, SqliteConnection};
+use sqlx::{Connection, Row, SqliteConnection};
 use std::collections::BTreeSet;
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -133,6 +133,9 @@ pub(crate) async fn prepare_cve_bulk_load(
         DROP INDEX IF EXISTS idx_cve_cvss_severity_score;
         DROP INDEX IF EXISTS idx_cve_affected_cve_db_id;
         DROP INDEX IF EXISTS idx_cve_affected_vendor_product_cve_db_id;
+        DROP INDEX IF EXISTS idx_cve_affected_names;
+        DROP INDEX IF EXISTS idx_cve_cvss_scores;
+        DROP INDEX IF EXISTS idx_cve_rejected;
         DROP INDEX IF EXISTS idx_cve_cwe_cwe_id_cve_db_id;
         "#,
     )
@@ -192,6 +195,7 @@ pub(crate) async fn finish_cve_bulk_load_with_index_signal(
     ] {
         run_timed_stage(connection, label, sql).await?;
     }
+    ensure_search_indexes(connection).await?;
     rebuild_cve_search(connection).await?;
     for (label, sql) in [
         (
@@ -337,8 +341,19 @@ pub(crate) async fn finish_osv_bulk_load(
     Ok(())
 }
 
+/// Creates the optional search indexes that a database built by an earlier version lacks.
+pub(crate) async fn ensure_search_indexes(
+    connection: &mut SqliteConnection,
+) -> Result<(), sqlx::Error> {
+    for (label, sql) in super::schema::OPTIONAL_SEARCH_INDEXES {
+        run_timed_stage(connection, label, sql).await?;
+    }
+    Ok(())
+}
+
 /// Rebuilds every SQLx-owned external-content FTS5 index on one writer connection.
 pub(crate) async fn rebuild_search(connection: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    ensure_search_indexes(connection).await?;
     rebuild_cve_search(connection).await?;
     rebuild_osv_search(connection).await
 }
@@ -347,12 +362,13 @@ pub(crate) async fn rebuild_search(connection: &mut SqliteConnection) -> Result<
 pub(crate) async fn rebuild_osv_search(
     connection: &mut SqliteConnection,
 ) -> Result<(), sqlx::Error> {
+    let mut transaction = connection.begin().await?;
     sqlx::raw_sql(
         "DELETE FROM osv_text_fts; INSERT INTO osv_text_fts(rowid, osv_id, summary, details, aliases, packages) SELECT advisory.rowid, advisory.osv_id, COALESCE(advisory.summary, ''), COALESCE(advisory.details, ''), COALESCE((SELECT group_concat(alias_id, ' ') FROM osv_aliases WHERE osv_aliases.osv_id=advisory.osv_id), ''), COALESCE((SELECT group_concat(COALESCE(ecosystem, '') || ' ' || COALESCE(package_name, '') || ' ' || COALESCE(purl, ''), ' ') FROM osv_affected_packages WHERE osv_affected_packages.osv_id=advisory.osv_id), '') FROM osv_advisories advisory;",
     )
-    .execute(&mut *connection)
+    .execute(&mut *transaction)
     .await?;
-    Ok(())
+    transaction.commit().await
 }
 
 /// Rebuilds CVE FTS after a bulk load with disabled triggers.
@@ -419,10 +435,14 @@ pub(crate) async fn rebuild_cve_search(
     Ok(())
 }
 
+/// CVEs refreshed per transaction. Bounds the WAL when an update applies a full archive.
+const CVE_SEARCH_REFRESH_BATCH_SIZE: usize = 10_000;
+
 /// Refreshes the derived CVE projections for a delta's changed CVE IDs.
 ///
 /// Delta imports already normalize only these parent rows. Rebuilding all search tables here
-/// would turn a small update into a full-table delete and FTS reindex.
+/// would turn a small update into a full-table delete and FTS reindex. Each batch commits the
+/// projection and both FTS tables together, so an interruption cannot leave a CVE unsearchable.
 pub(crate) async fn refresh_cve_search_for_ids(
     connection: &mut SqliteConnection,
     cve_ids: impl IntoIterator<Item = String>,
@@ -431,76 +451,93 @@ pub(crate) async fn refresh_cve_search_for_ids(
     if cve_ids.is_empty() {
         return Ok(());
     }
-    // SQLite's default variable limit is commonly 999. Leave headroom for future query changes.
     let cve_ids = cve_ids.into_iter().collect::<Vec<_>>();
-    for ids in cve_ids.chunks(900) {
-        for table in ["cve_summary_fts", "cve_affected_summary_fts"] {
-            let mut query = QueryBuilder::<Sqlite>::new(format!(
-                "DELETE FROM {table} WHERE rowid IN (SELECT cve_db_id FROM cve_summary_index WHERE cve_id IN ("
-            ));
-            let mut separated = query.separated(", ");
-            for id in ids {
-                separated.push_bind(id);
-            }
-            separated.push_unseparated("))");
-            query.build().execute(&mut *connection).await?;
-        }
-        let mut delete_projection =
-            QueryBuilder::<Sqlite>::new("DELETE FROM cve_summary_index WHERE cve_id IN (");
-        let mut separated = delete_projection.separated(", ");
-        for id in ids {
-            separated.push_bind(id);
-        }
-        separated.push_unseparated(")");
-        delete_projection.build().execute(&mut *connection).await?;
-
-        let mut projection = QueryBuilder::<Sqlite>::new(
-            "INSERT INTO cve_summary_index(cve_db_id, cve_id, title, description_en, affected_text, vendor_text, product_text, reference_text) \
-             WITH target AS (SELECT id, cve_id, title, description_en, reference_text FROM cve WHERE cve_id IN (",
-        );
-        {
-            let mut separated = projection.separated(", ");
-            for id in ids {
-                separated.push_bind(id);
-            }
-        }
-        projection.push(
-            ")), affected_agg AS ( \
-                SELECT affected.cve_db_id, \
-                       group_concat(COALESCE(affected.vendor, '') || ' ' || COALESCE(affected.product, '') || ' ' || COALESCE(affected.package_name, '') || ' ' || affected.version_text, ' ') AS affected_text, \
-                       group_concat(COALESCE(affected.vendor, ''), ' ') AS vendor_text, \
-                       group_concat(COALESCE(affected.product, '') || ' ' || COALESCE(affected.package_name, ''), ' ') AS product_text \
-                FROM cve_affected affected JOIN target ON target.id=affected.cve_db_id GROUP BY affected.cve_db_id \
-              ) \
-              SELECT target.id, target.cve_id, target.title, target.description_en, \
-                     COALESCE(affected.affected_text, ''), COALESCE(affected.vendor_text, ''), \
-                     COALESCE(affected.product_text, ''), target.reference_text \
-              FROM target LEFT JOIN affected_agg affected ON affected.cve_db_id=target.id",
-        );
-        projection.build().execute(&mut *connection).await?;
-
-        for (table, columns) in [
-            (
-                "cve_summary_fts",
-                "cve_id, title, description_en, affected_text, reference_text",
-            ),
-            (
-                "cve_affected_summary_fts",
-                "cve_id, vendor_text, product_text, affected_text",
-            ),
-        ] {
-            let mut query = QueryBuilder::<Sqlite>::new(format!(
-                "INSERT INTO {table}(rowid, {columns}) SELECT cve_db_id, {columns} FROM cve_summary_index WHERE cve_id IN ("
-            ));
-            let mut separated = query.separated(", ");
-            for id in ids {
-                separated.push_bind(id);
-            }
-            separated.push_unseparated(")");
-            query.build().execute(&mut *connection).await?;
-        }
+    sqlx::query(
+        "CREATE TEMP TABLE IF NOT EXISTS cve_search_refresh( \
+            cve_db_id INTEGER PRIMARY KEY, cve_id TEXT, title TEXT, description_en TEXT, \
+            affected_text TEXT, vendor_text TEXT, product_text TEXT, reference_text TEXT, \
+            summary_changed INTEGER, affected_changed INTEGER)",
+    )
+    .execute(&mut *connection)
+    .await?;
+    for ids in cve_ids.chunks(CVE_SEARCH_REFRESH_BATCH_SIZE) {
+        refresh_cve_search_batch(connection, ids).await?;
     }
+    sqlx::query("DROP TABLE temp.cve_search_refresh")
+        .execute(&mut *connection)
+        .await?;
     Ok(())
+}
+
+async fn refresh_cve_search_batch(
+    connection: &mut SqliteConnection,
+    cve_ids: &[String],
+) -> Result<(), sqlx::Error> {
+    let cve_ids = serde_json::to_string(cve_ids)
+        .map_err(|error| sqlx::Error::Protocol(format!("failed to encode CVE IDs: {error}")))?;
+    let mut transaction = connection.begin().await?;
+    sqlx::query("DELETE FROM temp.cve_search_refresh")
+        .execute(&mut *transaction)
+        .await?;
+    // Many CVE updates leave the searchable text alone, and FTS maintenance dominates a refresh,
+    // so compare first. The docsize lookups also repair rows missing from an FTS table.
+    sqlx::query(
+        r#"
+        INSERT INTO temp.cve_search_refresh
+        WITH
+        target AS (
+            SELECT id, cve_id, title, description_en, reference_text FROM cve
+            WHERE cve_id IN (SELECT value FROM json_each(?))
+        ),
+        affected_agg AS (
+            SELECT affected.cve_db_id,
+                   group_concat(COALESCE(affected.vendor, '') || ' ' || COALESCE(affected.product, '') || ' ' || COALESCE(affected.package_name, '') || ' ' || affected.version_text, ' ') AS affected_text,
+                   group_concat(COALESCE(affected.vendor, ''), ' ') AS vendor_text,
+                   group_concat(COALESCE(affected.product, '') || ' ' || COALESCE(affected.package_name, ''), ' ') AS product_text
+            FROM cve_affected affected JOIN target ON target.id=affected.cve_db_id
+            GROUP BY affected.cve_db_id
+        ),
+        current AS (
+            SELECT target.id, target.cve_id, target.title, target.description_en,
+                   COALESCE(affected.affected_text, '') AS affected_text,
+                   COALESCE(affected.vendor_text, '') AS vendor_text,
+                   COALESCE(affected.product_text, '') AS product_text,
+                   target.reference_text
+            FROM target LEFT JOIN affected_agg affected ON affected.cve_db_id=target.id
+        )
+        SELECT current.*,
+               stored.cve_db_id IS NULL
+                   OR current.title IS NOT stored.title
+                   OR current.description_en IS NOT stored.description_en
+                   OR current.affected_text IS NOT stored.affected_text
+                   OR current.reference_text IS NOT stored.reference_text
+                   OR NOT EXISTS (SELECT 1 FROM cve_summary_fts_docsize WHERE id=current.id),
+               stored.cve_db_id IS NULL
+                   OR current.affected_text IS NOT stored.affected_text
+                   OR current.vendor_text IS NOT stored.vendor_text
+                   OR current.product_text IS NOT stored.product_text
+                   OR NOT EXISTS (SELECT 1 FROM cve_affected_summary_fts_docsize WHERE id=current.id)
+        FROM current LEFT JOIN cve_summary_index stored ON stored.cve_db_id=current.id
+        "#,
+    )
+    .bind(cve_ids)
+    .execute(&mut *transaction)
+    .await?;
+    // FTS5 flushes its pending terms whenever rowids go backwards, so write in rowid order.
+    for sql in [
+        "INSERT OR REPLACE INTO cve_summary_index(cve_db_id, cve_id, title, description_en, affected_text, vendor_text, product_text, reference_text) \
+         SELECT cve_db_id, cve_id, title, description_en, affected_text, vendor_text, product_text, reference_text \
+         FROM temp.cve_search_refresh WHERE summary_changed OR affected_changed ORDER BY cve_db_id",
+        "INSERT OR REPLACE INTO cve_summary_fts(rowid, cve_id, title, description_en, affected_text, reference_text) \
+         SELECT cve_db_id, cve_id, title, description_en, affected_text, reference_text \
+         FROM temp.cve_search_refresh WHERE summary_changed ORDER BY cve_db_id",
+        "INSERT OR REPLACE INTO cve_affected_summary_fts(rowid, cve_id, vendor_text, product_text, affected_text) \
+         SELECT cve_db_id, cve_id, vendor_text, product_text, affected_text \
+         FROM temp.cve_search_refresh WHERE affected_changed ORDER BY cve_db_id",
+    ] {
+        sqlx::query(sql).execute(&mut *transaction).await?;
+    }
+    transaction.commit().await
 }
 
 /// Verifies the schema objects required by queries.

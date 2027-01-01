@@ -1,4 +1,4 @@
-use super::common::{connect_database, print_json};
+use super::common::{close_database, open_database, print_json};
 
 /// CLI arguments for `qanvuli query`.
 #[derive(Debug, clap::Args)]
@@ -47,24 +47,16 @@ struct PackageArgs {
 pub async fn run(db_url: &str, args: Args) -> Result<(), String> {
     match args.command {
         Command::Resolve(args) => {
-            let db = connect_database(db_url).await?;
-            db.check_required_schema()
-                .await
-                .map_err(|error| format!("database rebuild required or check failed: {error}"))?;
+            let db = open_database(db_url).await?;
             let result = db
                 .resolve_identifier(&args.id)
                 .await
                 .map_err(|error| format!("failed to resolve identifier: {error}"))?;
             print_json(&result)?;
-            db.close()
-                .await
-                .map_err(|error| format!("failed to close database: {error}"))?;
+            close_database(db).await?;
         }
         Command::EnrichedCve(args) => {
-            let db = connect_database(db_url).await?;
-            db.check_required_schema()
-                .await
-                .map_err(|error| format!("database rebuild required or check failed: {error}"))?;
+            let db = open_database(db_url).await?;
             let summary = db
                 .find_cve_summary(&args.id)
                 .await
@@ -74,15 +66,10 @@ pub async fn run(db_url: &str, args: Args) -> Result<(), String> {
                 .await
                 .map_err(|error| format!("failed to enrich CVE: {error}"))?;
             print_json(&serde_json::json!({"summary": summary, "detail": detail}))?;
-            db.close()
-                .await
-                .map_err(|error| format!("failed to close database: {error}"))?;
+            close_database(db).await?;
         }
         Command::Package(args) => {
-            let db = connect_database(db_url).await?;
-            db.check_required_schema()
-                .await
-                .map_err(|error| format!("database rebuild required or check failed: {error}"))?;
+            let db = open_database(db_url).await?;
             let findings = db
                 .query_osv_package_with_purl(
                     &args.ecosystem,
@@ -120,9 +107,7 @@ pub async fn run(db_url: &str, args: Args) -> Result<(), String> {
                 "findings": findings,
                 "enrichment": enrichment,
             }))?;
-            db.close()
-                .await
-                .map_err(|error| format!("failed to close database: {error}"))?;
+            close_database(db).await?;
         }
     }
     Ok(())

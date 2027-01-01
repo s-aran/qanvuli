@@ -1,11 +1,46 @@
 use super::*;
 
+#[tokio::test]
+async fn osv_deadline_reports_the_stalled_stage() {
+    let error = osv_deadline::<()>(
+        "read the next ZIP batch",
+        Duration::from_millis(1),
+        std::future::pending(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error, "OSV timed out after 1ms: read the next ZIP batch");
+}
+
+#[tokio::test]
+async fn osv_retry_stops_after_three_transient_failures() {
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let result = retry_osv(
+        "test",
+        None,
+        |_| true,
+        || async {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            Err::<(), _>(attempt)
+        },
+    )
+    .await;
+    assert_eq!(result, Err(3));
+}
+
 #[test]
-fn ingest_progress_uses_bounded_chunk_count() {
-    assert_eq!(ingest_chunk_count(0, None), 0);
-    assert_eq!(ingest_chunk_count(INGEST_CHUNK_SIZE, None), 1);
-    assert_eq!(ingest_chunk_count(INGEST_CHUNK_SIZE + 1, None), 2);
-    assert_eq!(ingest_chunk_count(INGEST_CHUNK_SIZE * 10, Some(3)), 3);
+fn max_chunks_selects_whole_chunks_of_records() {
+    assert_eq!(selected_entry_count(0, None), 0);
+    assert_eq!(
+        selected_entry_count(INGEST_CHUNK_SIZE + 1, None),
+        INGEST_CHUNK_SIZE + 1
+    );
+    assert_eq!(
+        selected_entry_count(INGEST_CHUNK_SIZE * 10, Some(3)),
+        INGEST_CHUNK_SIZE * 3
+    );
+    assert_eq!(selected_entry_count(7, Some(3)), 7);
+    assert_eq!(selected_entry_count(7, Some(0)), 0);
 }
 
 #[test]
@@ -324,6 +359,43 @@ fn osv_zip_reader_skips_seen_and_duplicate_osv_ids() {
     let _ = std::fs::remove_file(zip_path);
 }
 
+#[test]
+fn osv_zip_reader_splits_batches_by_uncompressed_size() {
+    use std::io::Write;
+
+    let zip_path = std::env::temp_dir().join(format!(
+        "qanvuli-osv-reader-size-{}-{}.zip",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    let large = " ".repeat(OSV_IMPORT_BATCH_BYTES / 2 + 1);
+    let oversized = " ".repeat(OSV_IMPORT_BATCH_BYTES + 1);
+    for (name, payload) in [
+        ("UBUNTU-1.json", large.as_str()),
+        ("UBUNTU-2.json", large.as_str()),
+        ("UBUNTU-3.json", oversized.as_str()),
+        ("UBUNTU-4.json", "{}"),
+        ("UBUNTU-5.json", "{}"),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(payload.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+
+    let (batch_tx, mut batch_rx) = mpsc::channel(8);
+    let result = read_osv_zip_batches(&zip_path, None, None, None, batch_tx);
+    std::fs::remove_file(zip_path).unwrap();
+    let ids = result.unwrap();
+    assert_eq!(ids.len(), 5);
+    let mut batches = Vec::new();
+    while let Ok(batch) = batch_rx.try_recv() {
+        batches.push(batch.unwrap().records.len());
+    }
+    assert_eq!(batches, [1, 1, 1, 2]);
+}
+
 #[tokio::test]
 async fn sqlx_zip_ingest_imports_cve_and_builds_stable_search() {
     use qanvuli_core::database::SqlxDatabase;
@@ -436,8 +508,11 @@ async fn eager_cleanup_removes_each_imported_osv_zip() {
             None,
             None,
             "2099-01-02T00:00:00Z",
-            OsvImportMode::IncrementalUpdate,
-            true,
+            OsvZipImportOptions {
+                mode: OsvImportMode::IncrementalUpdate,
+                eager_cleanup: true,
+                timeout: OSV_IMPORT_TIMEOUT,
+            },
         )
         .await
         .unwrap(),
@@ -580,4 +655,132 @@ async fn sqlx_osv_zip_failure_keeps_cursor_and_retry_is_idempotent() {
     database.close().await.unwrap();
     let _ = std::fs::remove_file(failing_zip);
     let _ = std::fs::remove_file(retry_zip);
+}
+
+#[tokio::test]
+async fn cve_zip_read_ahead_preserves_batches_and_reports_later_failures() {
+    use std::io::Write;
+
+    let count = CVE_IMPORT_BATCH_SIZE * 2 + 1;
+    for broken in [None, Some(CVE_IMPORT_BATCH_SIZE)] {
+        let path = std::env::temp_dir().join(format!(
+            "qanvuli-cve-batches-{}-{}.zip",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for index in 0..count {
+            let id = format!("CVE-2099-{index:05}");
+            zip.start_file(
+                format!("cves/2099/{id}.json"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            if broken == Some(index) {
+                zip.write_all(b"{broken").unwrap();
+            } else {
+                write!(
+                    zip,
+                    r#"{{"cveMetadata":{{"cveId":"{id}","state":"PUBLISHED"}}}}"#
+                )
+                .unwrap();
+            }
+        }
+        zip.finish().unwrap();
+        let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+        database.initialize().await.unwrap();
+        let imported = import_cve_zip(database.clone(), "test", &path, None).await;
+        std::fs::remove_file(&path).unwrap();
+        let stored = async |index: usize| {
+            database
+                .find_cve_summary(&format!("CVE-2099-{index:05}"))
+                .await
+                .unwrap()
+                .is_some()
+        };
+        assert!(stored(0).await && stored(CVE_IMPORT_BATCH_SIZE - 1).await);
+        if broken.is_some() {
+            assert!(imported.unwrap_err().contains("CVE batch 1"));
+            assert!(!stored(CVE_IMPORT_BATCH_SIZE + 1).await);
+            assert!(!stored(count - 1).await);
+        } else {
+            assert_eq!(imported.unwrap(), count);
+            assert!(stored(CVE_IMPORT_BATCH_SIZE).await && stored(count - 1).await);
+        }
+        database.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn risk_feeds_are_relinked_after_an_interrupted_update() {
+    use std::io::Write;
+
+    async fn import_cve(database: &SqlxDatabase, cve_id: &str) {
+        let path = std::env::temp_dir().join(format!(
+            "qanvuli-risk-relink-{cve_id}-{}-{}.zip",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file(
+            format!("cves/2099/0xxx/{cve_id}.json"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(format!(r#"{{"cveMetadata":{{"cveId":"{cve_id}","state":"PUBLISHED","datePublished":"2099-01-01T00:00:00Z","dateUpdated":"2099-01-01T00:00:00Z"}},"containers":{{"cna":{{"title":"fixture"}}}}}}"#).as_bytes())
+            .unwrap();
+        zip.finish().unwrap();
+        let imported = import_cve_zip(database.clone(), "test", &path, None).await;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(imported.unwrap(), 1);
+    }
+    let kev = || async { Ok(include_str!("../../../../../fixtures/kev/kev-test.json").to_owned()) };
+    let epss = || async {
+        Ok("#model_version:v1,score_date:2099-01-01\ncve,epss,percentile\nCVE-2099-0001,0.1,0.2\nCVE-2099-0002,0.3,0.4\n".to_owned())
+    };
+    let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    database.initialize().await.unwrap();
+    let scored = async |cve_id: &str| {
+        database
+            .enriched_cve_summaries(&[cve_id.to_owned()])
+            .await
+            .unwrap()[0]
+            .epss
+            .is_some()
+    };
+
+    import_cve(&database, "CVE-2099-0001").await;
+    assert!(
+        apply_risk_feeds(&database, "test", kev(), epss())
+            .await
+            .unwrap()
+    );
+    // Unchanged feeds are skipped while no CVE was imported.
+    assert!(
+        !apply_risk_feeds(&database, "test", kev(), epss())
+            .await
+            .unwrap()
+    );
+
+    import_cve(&database, "CVE-2099-0002").await;
+    let unavailable = async { Err("offline".to_owned()) };
+    assert!(
+        apply_risk_feeds(&database, "test", kev(), unavailable)
+            .await
+            .is_err()
+    );
+    assert!(!scored("CVE-2099-0002").await);
+
+    // The next run imports no CVE and sees the same feeds, but completes the pending link.
+    assert!(
+        apply_risk_feeds(&database, "test", kev(), epss())
+            .await
+            .unwrap()
+    );
+    assert!(scored("CVE-2099-0002").await);
+    assert!(
+        !apply_risk_feeds(&database, "test", kev(), epss())
+            .await
+            .unwrap()
+    );
 }

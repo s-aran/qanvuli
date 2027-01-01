@@ -1,14 +1,15 @@
 use super::common::{
-    CVE_DELTA_CURSOR_METADATA_KEY, CveArchiveOwnership, IngestProgress, IngestProgressCallback,
-    OSV_SOURCE_PREFIX_HELP, OsvImportMode, OsvImportSelection, ReleaseAssetKind,
-    cleanup_processed_cve_archive, connect_database, cve_full_asset_cursor,
+    CVE_DELTA_CURSOR_METADATA_KEY, CveArchiveOwnership, DownloadedAsset, IngestProgress,
+    IngestProgressCallback, OSV_SOURCE_PREFIX_HELP, OsvImportMode, OsvImportSelection,
+    ReleaseAssetKind, cleanup_processed_cve_archive, connect_database, cve_full_asset_cursor,
     download_latest_asset_with_source_with_progress, download_osv_selection_from_gcs,
     import_cve_zip_bulk_with_index_signal, import_downloaded_osv_selection, redact_database_url,
     sync_capec_catalog, sync_cwe_catalog, sync_risk_feeds,
 };
+use chrono::{DateTime, Utc};
 use qanvuli_core::database::{
     DatabaseReplacement, RecoveryAction, candidate_database_path, recover_interrupted_replacement,
-    remove_interrupted_replacement_candidates, remove_sqlite_database_files,
+    remove_interrupted_replacement_candidates, remove_sqlite_database_files, sqlite_database_url,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -152,15 +153,14 @@ async fn run_with_progress(
             "init".to_owned(),
         )
         .await?;
-        let cursor = asset
-            .published_at
-            .or_else(|| cve_full_asset_cursor(&asset.path));
+        let cursor = downloaded_archive_cursor(&asset);
         (asset.path, cursor, CveArchiveOwnership::Downloaded)
     };
 
     let candidate_path = candidate_database_path(&target)
         .map_err(|error| format!("failed to create replacement path: {error}"))?;
-    let candidate_url = format!("sqlite://{}?mode=rwc", candidate_path.display());
+    let candidate_url = sqlite_database_url(&candidate_path)
+        .map_err(|error| format!("failed to create replacement database URL: {error}"))?;
     emit_init_progress(
         &progress,
         &asset_path.display().to_string(),
@@ -200,7 +200,13 @@ async fn run_with_progress(
                     .to_owned()
             })?;
             eprintln!("init: CVE index construction started; beginning OSV prefetch");
-            download_osv_selection_from_gcs("init", osv_selection, None).await
+            download_osv_selection_from_gcs(
+                "init",
+                osv_selection,
+                None,
+                super::common::OSV_DOWNLOAD_BUDGET,
+            )
+            .await
         });
         let cve_result = import_cve_zip_bulk_with_index_signal(
             db_for_build.clone(),
@@ -258,6 +264,7 @@ async fn run_with_progress(
             osv_download_result?,
             OsvImportMode::InitialReplacement,
             eager_cleanup,
+            super::common::OSV_IMPORT_TIMEOUT,
         )
         .await?;
         emit_init_progress(
@@ -265,7 +272,7 @@ async fn run_with_progress(
             &asset_for_build.display().to_string(),
             "synchronizing risk feeds",
         );
-        sync_risk_feeds(db_for_build.clone(), "init", false).await?;
+        sync_risk_feeds(db_for_build.clone(), "init").await?;
         emit_init_progress(
             &progress_for_build,
             &asset_for_build.display().to_string(),
@@ -320,6 +327,14 @@ async fn run_with_progress(
         );
     }
     Ok(())
+}
+
+/// Chooses where the first `update` resumes after installing a downloaded full archive.
+///
+/// The archive is a midnight snapshot that may be published hours later. Resuming from its
+/// nominal date re-applies idempotent deltas instead of skipping those hours.
+fn downloaded_archive_cursor(asset: &DownloadedAsset) -> Option<DateTime<Utc>> {
+    cve_full_asset_cursor(&asset.path).or(asset.published_at)
 }
 
 async fn abort_osv_prefetch<T>(
@@ -406,6 +421,24 @@ pub async fn run_default_with_progress_and_keep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloaded_archive_cursor_uses_the_snapshot_date_not_the_release_time() {
+        let published_at = "2099-01-02T05:30:00Z".parse().unwrap();
+        let asset = |name: &str| DownloadedAsset {
+            path: PathBuf::from(name),
+            downloaded: true,
+            published_at: Some(published_at),
+        };
+        assert_eq!(
+            downloaded_archive_cursor(&asset("2099-01-02_all_CVEs_at_midnight.zip.zip")),
+            Some("2099-01-02T00:00:00Z".parse().unwrap())
+        );
+        assert_eq!(
+            downloaded_archive_cursor(&asset("renamed.zip")),
+            Some(published_at)
+        );
+    }
     use clap::{CommandFactory, Parser};
     use qanvuli_core::database::{OsvRawRecord, SqlxDatabase};
     use sqlx::{Connection, Executor};

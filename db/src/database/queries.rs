@@ -1,8 +1,11 @@
 //! High-level vulnerability queries.
 
+use super::sqlx_database::osv_query::{
+    OSV_SUMMARY_COLUMNS, OSV_UNRANKED_ORDER, OsvPackageFilter, OsvScopedFilters, push_osv_page,
+};
 use super::sqlx_database::{
     SqlxCveSearch, SqlxCveSummary, SqlxCvssSearch, SqlxDatabase, SqlxOsvSummary,
-    cve_affected_descriptions, cve_stored_versions, sql_normalized_package_name,
+    cve_affected_descriptions, cve_stored_versions,
 };
 use crate::{
     AffectedPackageSummary, CveAdvancedQueryMode, CveAdvancedSearch, CveAffectedDetail,
@@ -41,21 +44,6 @@ type CompatAffectedRow = (
     Option<String>,
     String,
 );
-
-#[derive(Clone, Copy)]
-enum OsvPackageFilter<'a> {
-    Any,
-    Exact(&'a str),
-    Contains(&'a str),
-}
-
-#[derive(Clone, Copy)]
-struct OsvScopedFilters<'a> {
-    query: Option<&'a str>,
-    families: &'a [String],
-    ecosystems: Option<&'a [String]>,
-    package: OsvPackageFilter<'a>,
-}
 
 fn include_rejected(scope: CveStateScope) -> bool {
     scope == CveStateScope::IncludeRejected

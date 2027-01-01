@@ -1,4 +1,5 @@
 pub mod capec;
+pub mod catalog;
 pub mod cve;
 pub mod cwe;
 pub mod epss;

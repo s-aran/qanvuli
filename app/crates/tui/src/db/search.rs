@@ -660,15 +660,34 @@ impl<'a> CveSearchPlan<'a> {
                 .await
                 .map_err(|err| err.to_string()),
             Self::PackageVersion {
+                options,
                 ecosystem,
                 package,
                 version,
-                ..
-            } => Ok(affected_package_cve_ids(db, ecosystem, package, version)
-                .await?
-                .len() as u64),
+            } => {
+                let cve_ids = affected_package_cve_ids(db, ecosystem, package, version).await?;
+                count_visible_cves(db, &cve_ids, options.state_scope).await
+            }
         }
     }
+}
+
+/// Counts the identifiers the result list can show: rows that exist and match the state scope.
+async fn count_visible_cves(
+    db: &CveDatabase,
+    cve_ids: &[String],
+    state_scope: CveStateScope,
+) -> Result<u64, String> {
+    db.cve_summaries_by_ids_sorted(
+        cve_ids,
+        state_scope,
+        CveSummarySortOrder::default(),
+        (cve_ids.len() as u64).max(1),
+        0,
+    )
+    .await
+    .map(|rows| rows.len() as u64)
+    .map_err(|err| err.to_string())
 }
 
 async fn affected_package_cve_ids(
@@ -1095,9 +1114,24 @@ async fn count_by_term(
             db.count_cve_summaries_by_cve_id_prefix_with_state_scope(query, state_scope)
                 .await
         }
-        SearchTerm::Identifier(query) => db.resolve_identifier(query).await.map(|resolution| {
-            (resolution.related_cve_ids.len() + resolution.related_osv_ids.len()) as u64
-        }),
+        SearchTerm::Identifier(query) => {
+            let resolution = db
+                .resolve_identifier(query)
+                .await
+                .map_err(|err| err.to_string())?;
+            let cves = count_visible_cves(db, &resolution.related_cve_ids, state_scope).await?;
+            let osv_ids = &resolution.related_osv_ids;
+            let osv = db
+                .osv_summaries_by_ids_sorted(
+                    osv_ids,
+                    CveSummarySortOrder::default(),
+                    (osv_ids.len() as u64).max(1),
+                    0,
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(cves + osv.len() as u64)
+        }
     }
     .map_err(|err| err.to_string())
 }
@@ -1662,6 +1696,36 @@ mod tests {
             assert!(result.candidates.is_empty());
             assert_eq!(run_count_request(db, request).await.unwrap(), 0);
         });
+    }
+
+    #[tokio::test]
+    async fn identifier_count_matches_the_visible_state_scope() {
+        let db = CveDatabase::connect("sqlite::memory:").await.unwrap();
+        db.initialize().await.unwrap();
+        db.import_cve_raw_jsons(vec![
+            r#"{"cveMetadata":{"cveId":"CVE-2099-4001","state":"REJECTED","datePublished":"2099-01-01T00:00:00Z","dateUpdated":"2099-01-01T00:00:00Z"},"containers":{"cna":{"rejectedReasons":[{"lang":"en","value":"duplicate"}]}}}"#.to_owned(),
+        ])
+        .await
+        .unwrap();
+        for (state_scope, expected) in [
+            (CveStateScope::PublishedOnly, 0),
+            (CveStateScope::from_include_rejected(true), 1),
+        ] {
+            let request = SearchRequest::Query {
+                term: SearchTerm::Identifier("CVE-2099-4001".to_owned()),
+                state_scope,
+                kev_only: false,
+                sort_order: CveSummarySortOrder::PublishedDesc,
+            };
+            let result = run_search_request(db.clone(), request.clone(), 10, 0)
+                .await
+                .unwrap();
+            assert_eq!(result.candidates.len(), expected);
+            assert_eq!(
+                run_count_request(db.clone(), request).await.unwrap(),
+                expected as u64
+            );
+        }
     }
 
     #[test]

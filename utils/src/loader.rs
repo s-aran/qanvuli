@@ -24,11 +24,7 @@ pub trait JsonStorage {
 
     fn entries(&self) -> Vec<JsonEntry> {
         self.paths()
-            .map(|path| JsonEntry {
-                path,
-                index: None,
-                filesystem_path: None,
-            })
+            .map(|path| JsonEntry { path, index: None })
             .collect()
     }
 }
@@ -37,7 +33,6 @@ pub trait JsonStorage {
 pub struct JsonEntry {
     pub path: String,
     pub index: Option<usize>,
-    pub filesystem_path: Option<PathBuf>,
 }
 
 pub struct DirectoryStorage {
@@ -96,7 +91,6 @@ pub struct ZipStorage {
     stream: Option<zip::ZipArchive<Box<dyn ReadSeek>>>,
     extracted_dir: Option<PathBuf>,
     in_memory_archive: Option<Arc<[u8]>>,
-    extracted_entries: Vec<JsonEntry>,
     cleanup_extracted_dir_on_drop: bool,
 }
 
@@ -121,7 +115,6 @@ impl ZipStorage {
                     stream: Some(nested.stream),
                     extracted_dir: nested.extracted_dir,
                     in_memory_archive: nested.in_memory_archive,
-                    extracted_entries: Vec::new(),
                     cleanup_extracted_dir_on_drop: true,
                 });
             }
@@ -131,7 +124,6 @@ impl ZipStorage {
             stream: Some(stream),
             extracted_dir: None,
             in_memory_archive: None,
-            extracted_entries: Vec::new(),
             cleanup_extracted_dir_on_drop: true,
         })
     }
@@ -160,7 +152,6 @@ impl ZipStorage {
             stream: Some(stream),
             extracted_dir: None,
             in_memory_archive: Some(archive),
-            extracted_entries: Vec::new(),
             cleanup_extracted_dir_on_drop: true,
         })
     }
@@ -182,15 +173,6 @@ impl ZipStorage {
 impl JsonStorage for ZipStorage {
     fn read_bytes(&mut self, path: impl Into<String>) -> Result<Vec<u8>, Error> {
         let path = path.into();
-        if let Some(filesystem_path) = self
-            .extracted_entries
-            .iter()
-            .find(|entry| entry.path == path)
-            .and_then(|entry| entry.filesystem_path.as_ref())
-        {
-            return Ok(std::fs::read(filesystem_path)?);
-        }
-
         let mut f = self
             .stream
             .as_mut()
@@ -201,29 +183,18 @@ impl JsonStorage for ZipStorage {
     }
 
     fn paths(&self) -> impl Iterator<Item = String> {
-        let names: Vec<String> = if self.extracted_entries.is_empty() {
-            self.stream.as_ref().map_or_else(Vec::new, |stream| {
-                stream
-                    .file_names()
-                    .filter_map(Result::ok)
-                    .filter(|path| is_cve_json_path(path))
-                    .map(|path| path.into_owned())
-                    .collect()
-            })
-        } else {
-            self.extracted_entries
-                .iter()
-                .map(|entry| entry.path.clone())
+        let names = self.stream.as_ref().map_or_else(Vec::new, |stream| {
+            stream
+                .file_names()
+                .filter_map(Result::ok)
+                .filter(|path| is_cve_json_path(path))
+                .map(|path| path.into_owned())
                 .collect()
-        };
+        });
         names.into_iter()
     }
 
     fn entries(&self) -> Vec<JsonEntry> {
-        if !self.extracted_entries.is_empty() {
-            return self.extracted_entries.clone();
-        }
-
         let Some(stream) = self.stream.as_ref() else {
             return Vec::new();
         };
@@ -234,7 +205,6 @@ impl JsonStorage for ZipStorage {
                     Some(JsonEntry {
                         path: path.into_owned(),
                         index: Some(index),
-                        filesystem_path: None,
                     })
                 } else {
                     None
@@ -244,10 +214,6 @@ impl JsonStorage for ZipStorage {
     }
 
     fn read_entry(&mut self, entry: &JsonEntry) -> Result<Vec<u8>, Error> {
-        if let Some(filesystem_path) = &entry.filesystem_path {
-            return Ok(std::fs::read(filesystem_path)?);
-        }
-
         let stream = self
             .stream
             .as_mut()
@@ -328,6 +294,26 @@ fn extract_nested_cve_zip(
             temp_dir.display()
         )
     })?;
+    match spool_nested_cve_zip(stream, nested_name, nested_zip_size, &temp_dir) {
+        Ok(inner) => Ok(NestedArchive {
+            extracted_dir: Some(temp_dir),
+            in_memory_archive: None,
+            stream: inner,
+        }),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            Err(error)
+        }
+    }
+}
+
+/// Copies the nested ZIP into `temp_dir` and opens it. The caller owns directory cleanup.
+fn spool_nested_cve_zip(
+    stream: &mut zip::ZipArchive<Box<dyn ReadSeek>>,
+    nested_name: &str,
+    nested_zip_size: u64,
+    temp_dir: &std::path::Path,
+) -> Result<zip::ZipArchive<Box<dyn ReadSeek>>, Error> {
     let inner_path = temp_dir.join("inner.zip");
 
     eprintln!(
@@ -383,11 +369,7 @@ fn extract_nested_cve_zip(
         open_started.elapsed()
     );
 
-    Ok(NestedArchive {
-        extracted_dir: Some(temp_dir),
-        in_memory_archive: None,
-        stream: inner,
-    })
+    Ok(inner)
 }
 
 fn nested_archive_fits_memory(size: u64) -> bool {

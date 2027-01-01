@@ -330,103 +330,27 @@ impl SqlxDatabase {
         limit: u64,
         offset: u64,
     ) -> Result<Vec<OsvSummary>, sqlx::Error> {
-        if filters.query.is_none()
-            && filters.families.is_empty()
-            && filters.ecosystems.is_none_or(<[String]>::is_empty)
-            && matches!(filters.package, OsvPackageFilter::Any)
-        {
-            return self
-                .search_osv_unfiltered_sorted(sort_order, limit, offset)
-                .await;
-        }
-        let query_terms = filters
-            .query
-            .map(crate::database::search::fts_tokens)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|term| format!("%{term}%"))
-            .collect::<Vec<_>>();
-        let (package, package_like) = match filters.package {
-            OsvPackageFilter::Any => (None, None),
-            OsvPackageFilter::Exact(value) => (Some(value.to_owned()), None),
-            OsvPackageFilter::Contains(value) => (None, Some(format!("%{value}%"))),
+        let mut query = if filters.is_unfiltered() {
+            sqlx::QueryBuilder::new(format!(
+                "SELECT {OSV_SUMMARY_COLUMNS} FROM osv_advisories AS advisory"
+            ))
+        } else {
+            filters.select(&format!("DISTINCT {OSV_SUMMARY_COLUMNS}"))?
         };
-        let families = filters.families.to_vec();
-        let ecosystems = filters.ecosystems.unwrap_or_default().to_vec();
-        self.writer.with_connection(|connection| Box::pin(async move {
-            let families_json = serde_json::to_string(&families).unwrap_or_default();
-            let ecosystems_json = serde_json::to_string(&ecosystems).unwrap_or_default();
-            let query_terms_json = serde_json::to_string(&query_terms).unwrap_or_default();
-            let stored_package = sql_normalized_package_name("p.package_name", "p.ecosystem");
-            let input_package = sql_normalized_package_name("input.package_name", "p.ecosystem");
-            let order_by = match sort_order {
-                crate::CveSummarySortOrder::PublishedAsc => "a.published_at IS NULL ASC, a.published_at ASC, a.osv_id ASC",
-                crate::CveSummarySortOrder::PublishedDesc => "a.published_at IS NULL ASC, a.published_at DESC, a.osv_id DESC",
-                crate::CveSummarySortOrder::UpdatedAsc => "a.modified_at ASC, a.osv_id ASC",
-                crate::CveSummarySortOrder::UpdatedDesc => "a.modified_at DESC, a.osv_id DESC",
-                crate::CveSummarySortOrder::CveIdAsc | crate::CveSummarySortOrder::ScoreAsc => "a.osv_id ASC",
-                crate::CveSummarySortOrder::CveIdDesc | crate::CveSummarySortOrder::ScoreDesc => "a.osv_id DESC",
-                crate::CveSummarySortOrder::RelationRankAsc => "a.published_at ASC, a.osv_id ASC",
-                crate::CveSummarySortOrder::RelationRankDesc => "a.published_at DESC, a.osv_id DESC",
-            };
-            let statement = format!("WITH input(package_name, package_like) AS (VALUES (?, ?)) SELECT DISTINCT a.osv_id, a.published_at, COALESCE(a.modified_at, '') AS modified_at, a.summary, a.details, a.withdrawn_at, (SELECT group_concat(COALESCE(package.ecosystem, '') || ':' || COALESCE(package.package_name, ''), ', ') FROM osv_affected_packages AS package WHERE package.osv_id=a.osv_id) AS package_summary FROM input CROSS JOIN osv_advisories a LEFT JOIN osv_affected_packages p ON p.osv_id=a.osv_id WHERE (json_array_length(?)=0 OR NOT EXISTS(SELECT 1 FROM json_each(?) term WHERE NOT (a.osv_id LIKE term.value OR COALESCE(a.summary, '') LIKE term.value OR COALESCE(a.details, '') LIKE term.value OR EXISTS(SELECT 1 FROM osv_affected_packages text_package WHERE text_package.osv_id=a.osv_id AND (COALESCE(text_package.ecosystem, '') LIKE term.value OR COALESCE(text_package.package_name, '') LIKE term.value OR COALESCE(text_package.purl, '') LIKE term.value))))) AND (json_array_length(?)=0 OR EXISTS(SELECT 1 FROM json_each(?) f WHERE a.osv_id LIKE f.value || '-%')) AND (json_array_length(?)=0 OR p.ecosystem IN (SELECT value FROM json_each(?))) AND (input.package_name IS NULL OR {stored_package}={input_package} COLLATE BINARY) AND (input.package_like IS NULL OR p.package_name LIKE input.package_like OR p.purl LIKE input.package_like) ORDER BY {order_by} LIMIT ? OFFSET ?");
-            let rows: Vec<SqlxOsvSummary> = sqlx::query_as(sqlx::AssertSqlSafe(statement))
-                .bind(&package)
-                .bind(&package_like)
-                .bind(&query_terms_json).bind(&query_terms_json)
-                .bind(&families_json).bind(&families_json).bind(&ecosystems_json).bind(&ecosystems_json)
-                .bind(limit as i64).bind(offset as i64)
-                .fetch_all(connection).await?;
-            Ok(rows.into_iter().map(osv_summary).collect())
-        })).await
-    }
-
-    async fn search_osv_unfiltered_sorted(
-        &self,
-        sort_order: crate::CveSummarySortOrder,
-        limit: u64,
-        offset: u64,
-    ) -> Result<Vec<OsvSummary>, sqlx::Error> {
-        self.writer.with_connection(|connection| Box::pin(async move {
-            let mut statement = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT a.osv_id, a.published_at, COALESCE(a.modified_at, '') AS modified_at, a.summary, a.details, a.withdrawn_at, (SELECT group_concat(COALESCE(package.ecosystem, '') || ':' || COALESCE(package.package_name, ''), ', ') FROM osv_affected_packages AS package WHERE package.osv_id=a.osv_id) AS package_summary FROM osv_advisories AS a",
-            );
-            match sort_order {
-                crate::CveSummarySortOrder::PublishedAsc => statement.push(
-                    " ORDER BY a.published_at IS NULL ASC, a.published_at ASC, a.osv_id ASC",
-                ),
-                crate::CveSummarySortOrder::PublishedDesc => statement.push(
-                    " ORDER BY a.published_at IS NULL ASC, a.published_at DESC, a.osv_id DESC",
-                ),
-                crate::CveSummarySortOrder::UpdatedAsc => {
-                    statement.push(" ORDER BY a.modified_at ASC, a.osv_id ASC")
-                }
-                crate::CveSummarySortOrder::UpdatedDesc => {
-                    statement.push(" ORDER BY a.modified_at DESC, a.osv_id DESC")
-                }
-                crate::CveSummarySortOrder::CveIdAsc
-                | crate::CveSummarySortOrder::ScoreAsc => {
-                    statement.push(" ORDER BY a.osv_id ASC")
-                }
-                crate::CveSummarySortOrder::CveIdDesc
-                | crate::CveSummarySortOrder::ScoreDesc => {
-                    statement.push(" ORDER BY a.osv_id DESC")
-                }
-                crate::CveSummarySortOrder::RelationRankAsc => {
-                    statement.push(" ORDER BY a.published_at ASC, a.osv_id ASC")
-                }
-                crate::CveSummarySortOrder::RelationRankDesc => {
-                    statement.push(" ORDER BY a.published_at DESC, a.osv_id DESC")
-                }
-            };
-            statement
-                .push(" LIMIT ")
-                .push_bind(i64::try_from(limit).unwrap_or(i64::MAX).max(1))
-                .push(" OFFSET ")
-                .push_bind(i64::try_from(offset).unwrap_or(i64::MAX));
-            let rows: Vec<SqlxOsvSummary> = statement.build_query_as().fetch_all(connection).await?;
-            Ok(rows.into_iter().map(osv_summary).collect())
-        })).await
+        push_osv_page(
+            &mut query,
+            sort_order,
+            OSV_UNRANKED_ORDER,
+            i64::try_from(limit).unwrap_or(i64::MAX).max(1),
+            i64::try_from(offset).unwrap_or(i64::MAX),
+        );
+        let rows: Vec<SqlxOsvSummary> = self
+            .writer
+            .with_connection(|connection| {
+                Box::pin(async move { query.build_query_as().fetch_all(connection).await })
+            })
+            .await?;
+        Ok(rows.into_iter().map(osv_summary).collect())
     }
 
     pub async fn count_osv_summaries_scoped(
@@ -519,35 +443,13 @@ impl SqlxDatabase {
         &self,
         filters: OsvScopedFilters<'_>,
     ) -> Result<u64, sqlx::Error> {
-        let query_terms = filters
-            .query
-            .map(crate::database::search::fts_tokens)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|term| format!("%{term}%"))
-            .collect::<Vec<_>>();
-        let query_terms = serde_json::to_string(&query_terms)
-            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-        let families = serde_json::to_string(filters.families)
-            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-        let ecosystems = serde_json::to_string(filters.ecosystems.unwrap_or_default())
-            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-        let (package, package_like) = match filters.package {
-            OsvPackageFilter::Any => (None, None),
-            OsvPackageFilter::Exact(value) => (Some(value.to_owned()), None),
-            OsvPackageFilter::Contains(value) => (None, Some(format!("%{value}%"))),
-        };
-        self.writer.with_connection(|c| Box::pin(async move {
-            let stored_package = sql_normalized_package_name("p.package_name", "p.ecosystem");
-            let input_package = sql_normalized_package_name("input.package_name", "p.ecosystem");
-            let statement = format!("WITH input(package_name, package_like) AS (VALUES (?, ?)) SELECT COUNT(DISTINCT a.osv_id) FROM input CROSS JOIN osv_advisories a LEFT JOIN osv_affected_packages p ON p.osv_id=a.osv_id WHERE (json_array_length(?)=0 OR NOT EXISTS(SELECT 1 FROM json_each(?) term WHERE NOT (a.osv_id LIKE term.value OR COALESCE(a.summary, '') LIKE term.value OR COALESCE(a.details, '') LIKE term.value OR EXISTS(SELECT 1 FROM osv_affected_packages text_package WHERE text_package.osv_id=a.osv_id AND (COALESCE(text_package.ecosystem, '') LIKE term.value OR COALESCE(text_package.package_name, '') LIKE term.value OR COALESCE(text_package.purl, '') LIKE term.value))))) AND (json_array_length(?)=0 OR EXISTS(SELECT 1 FROM json_each(?) f WHERE a.osv_id LIKE f.value || '-%')) AND (json_array_length(?)=0 OR p.ecosystem IN (SELECT value FROM json_each(?))) AND (input.package_name IS NULL OR {stored_package}={input_package} COLLATE BINARY) AND (input.package_like IS NULL OR p.package_name LIKE input.package_like OR p.purl LIKE input.package_like)");
-            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(statement))
-                .bind(&package)
-                .bind(&package_like)
-                .bind(&query_terms).bind(&query_terms)
-                .bind(&families).bind(&families).bind(&ecosystems).bind(&ecosystems)
-                .fetch_one(c).await?;
-            Ok(n as u64)
-        })).await
+        let mut query = filters.select("COUNT(DISTINCT advisory.osv_id)")?;
+        let count: i64 = self
+            .writer
+            .with_connection(|connection| {
+                Box::pin(async move { query.build_query_scalar().fetch_one(connection).await })
+            })
+            .await?;
+        Ok(count as u64)
     }
 }

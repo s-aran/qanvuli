@@ -1,3 +1,4 @@
+use super::osv_query::OsvPackageFilter;
 use super::*;
 
 #[tokio::test]
@@ -1190,6 +1191,82 @@ async fn incremental_osv_search_updates_only_changed_projection_and_matches_rebu
         .await
         .unwrap();
     assert_eq!(incremental_rows, rebuilt_rows);
+}
+
+#[tokio::test]
+async fn cve_search_refresh_rewrites_only_changed_or_missing_rows() {
+    fn record(id: &str, title: &str, product: &str) -> String {
+        format!(
+            r#"{{"cveMetadata":{{"cveId":"{id}","state":"PUBLISHED"}},"containers":{{"cna":{{"title":"{title}","affected":[{{"vendor":"acme","product":"{product}"}}]}}}}}}"#
+        )
+    }
+    async fn refresh(database: &SqlxDatabase, records: Vec<String>) -> i64 {
+        let (_, ids) = database
+            .import_cve_raw_jsons_deferred_search_with_ids(records)
+            .await
+            .unwrap();
+        let before = row_writes(database).await;
+        database.refresh_cve_search_for_ids(ids).await.unwrap();
+        let written = row_writes(database).await - before;
+        database.check_full_cve_search().await.unwrap();
+        written
+    }
+    async fn row_writes(database: &SqlxDatabase) -> i64 {
+        execute_scalar(database, "SELECT total_changes()").await
+    }
+    async fn execute_scalar(database: &SqlxDatabase, sql: &'static str) -> i64 {
+        database
+            .writer
+            .with_connection(|connection| {
+                Box::pin(async move { sqlx::query_scalar(sql).fetch_one(connection).await })
+            })
+            .await
+            .unwrap()
+    }
+    let hits = async |database: &SqlxDatabase, term: &str| {
+        database.search_cves(term, false, 10).await.unwrap().len()
+    };
+
+    let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    database.initialize().await.unwrap();
+    let first = record("CVE-2099-2001", "alphatitle", "oldproduct");
+    let second = record("CVE-2099-2002", "betatitle", "stable");
+    refresh(&database, vec![first.clone(), second.clone()]).await;
+
+    // Two staged rows are inserted (and later cleared), but no projection or FTS row is written.
+    let unchanged = refresh(&database, vec![first, second.clone()]).await;
+    assert_eq!(unchanged, 2);
+
+    refresh(
+        &database,
+        vec![
+            record("CVE-2099-2001", "gammatitle", "newproduct"),
+            second.clone(),
+        ],
+    )
+    .await;
+    assert_eq!(hits(&database, "alphatitle").await, 0);
+    assert_eq!(hits(&database, "gammatitle").await, 1);
+    assert_eq!(hits(&database, "oldproduct").await, 0);
+    assert_eq!(hits(&database, "newproduct").await, 1);
+    assert_eq!(hits(&database, "betatitle").await, 1);
+
+    // An interrupted refresh from an older version could leave the FTS row missing.
+    for sql in [
+        "DELETE FROM cve_summary_fts WHERE cve_id='CVE-2099-2002'",
+        "DELETE FROM cve_affected_summary_fts WHERE cve_id='CVE-2099-2002'",
+    ] {
+        database
+            .writer
+            .with_connection(|connection| {
+                Box::pin(async move { sqlx::query(sql).execute(connection).await.map(|_| ()) })
+            })
+            .await
+            .unwrap();
+    }
+    refresh(&database, vec![second]).await;
+    assert_eq!(hits(&database, "betatitle").await, 1);
+    database.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -3201,6 +3278,13 @@ async fn osv_cursor_advances_only_after_a_complete_retryable_sync() {
         completed,
         ("success".to_owned(), "2099-01-02T00:00:00Z".to_owned(), 1)
     );
+
+    // A later attempt that is interrupted or fails must still resume from the last success.
+    let cursor = Some("2099-01-02T00:00:00Z".to_owned());
+    database.begin_osv_sync().await.unwrap();
+    assert_eq!(database.osv_sync_cursor().await.unwrap(), cursor);
+    database.fail_osv_sync("network").await.unwrap();
+    assert_eq!(database.osv_sync_cursor().await.unwrap(), cursor);
 }
 
 #[tokio::test]
@@ -3306,4 +3390,800 @@ async fn imports_cwe_5_groupings() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, 101);
+}
+
+fn cve_with_affected(cve_id: &str, affected: &str) -> String {
+    format!(
+        r#"{{"cveMetadata":{{"cveId":"{cve_id}","state":"PUBLISHED","datePublished":"2099-01-01T00:00:00Z","dateUpdated":"2099-01-01T00:00:00Z"}},"containers":{{"cna":{{"title":"fixture","affected":[{affected}]}}}}}}"#
+    )
+}
+
+#[tokio::test]
+async fn excluding_wordpress_keeps_records_without_a_collection_url() {
+    let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    database.initialize().await.unwrap();
+    database
+        .import_cve_raw_jsons(vec![
+            cve_with_affected(
+                "CVE-2099-0001",
+                r#"{"vendor":"acme","product":"widget","versions":[{"version":"1","status":"affected"}]}"#,
+            ),
+            cve_with_affected(
+                "CVE-2099-0002",
+                r#"{"vendor":"acme","product":"widget","collectionURL":"https://wordpress.org/plugins","versions":[{"version":"1","status":"affected"}]}"#,
+            ),
+        ])
+        .await
+        .unwrap();
+    let ids =
+        |rows: Vec<SqlxCveSummary>| rows.into_iter().map(|row| row.cve_id).collect::<Vec<_>>();
+    // A limit of one is served by the FTS query and a larger one by the fallback scan.
+    for limit in [1, 10] {
+        let rows = database
+            .search_cves_by_affected(
+                None,
+                Some("widget".to_owned()),
+                false,
+                true,
+                false,
+                limit,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids(rows), ["CVE-2099-0001"], "limit {limit}");
+    }
+    let rows = database
+        .search_cves_by_affected_product_key(None, false, "widget".to_owned(), true, false, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(ids(rows), ["CVE-2099-0001"]);
+}
+
+#[tokio::test]
+async fn cve_list_fixed_versions_exclude_last_affected_and_open_bounds() {
+    let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    database.initialize().await.unwrap();
+    let affected = |bound: &str| {
+        format!(
+            r#"{{"vendor":"example","product":"example","packageName":"example","collectionURL":"https://pypi.org/project/example","versions":[{{"version":"0","status":"affected","versionType":"python",{bound}}}]}}"#
+        )
+    };
+    database
+        .import_cve_raw_jsons(vec![
+            cve_with_affected("CVE-2099-0001", &affected(r#""lessThan":"2.0""#)),
+            cve_with_affected("CVE-2099-0002", &affected(r#""lessThanOrEqual":"1.9""#)),
+            cve_with_affected("CVE-2099-0003", &affected(r#""lessThan":"*""#)),
+        ])
+        .await
+        .unwrap();
+    let fixed = database
+        .query_package_matches("PyPI", "example", "1.0", None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|finding| {
+            assert_eq!(finding.affected.status, "affected");
+            assert_eq!(
+                finding.priority_signals.has_fixed_version,
+                !finding.fixed_versions.is_empty()
+            );
+            (finding.primary_id, finding.fixed_versions)
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(fixed["CVE-2099-0001"], ["2.0"]);
+    assert!(fixed["CVE-2099-0002"].is_empty());
+    assert!(fixed["CVE-2099-0003"].is_empty());
+}
+
+#[tokio::test]
+async fn kev_import_removes_entries_withdrawn_from_the_catalog() {
+    let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    database.initialize().await.unwrap();
+    database
+        .import_cve_raw_json(cve_with_affected("CVE-2099-0001", ""))
+        .await
+        .unwrap();
+    database
+        .import_kev_json(include_str!("../../../../fixtures/kev/kev-test.json").to_owned())
+        .await
+        .unwrap();
+    assert_eq!(database.kev_entries(None, 10, 0).await.unwrap().len(), 1);
+    database
+        .import_kev_json(
+            r#"{"title":"KEV","catalogVersion":"2099.01.02","dateReleased":"2099-01-02T00:00:00Z","count":0,"vulnerabilities":[]}"#
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+    assert!(database.kev_entries(None, 10, 0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn graph_rebuild_removes_alias_edges_without_a_normalized_relation() {
+    let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    database.initialize().await.unwrap();
+    database
+        .import_osv_record(OsvRawRecord {
+            source_path: None,
+            raw_json: r#"{"schema_version":"1.8.0","id":"GHSA-2099-stale","modified":"2099-01-01T00:00:00Z","aliases":["CVE-2099-1"],"upstream":["UPSTREAM-1"]}"#.to_owned(),
+        })
+        .await
+        .unwrap();
+    database
+        .writer
+        .with_connection(|connection| {
+            Box::pin(async move {
+                sqlx::query("DELETE FROM osv_aliases")
+                    .execute(connection)
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+    database.rebuild_identifier_graph().await.unwrap();
+    let relations = database
+        .identifier_edges("GHSA-2099-stale")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|edge| edge.relation_type)
+        .collect::<Vec<_>>();
+    assert_eq!(relations, ["upstream"]);
+}
+
+#[tokio::test]
+async fn batched_cve_details_include_osv_package_summaries() {
+    let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    database.initialize().await.unwrap();
+    database
+        .import_cve_raw_json(cve_with_affected("CVE-2099-0001", ""))
+        .await
+        .unwrap();
+    database
+        .import_osv_record(OsvRawRecord {
+            source_path: None,
+            raw_json: r#"{"schema_version":"1.8.0","id":"GHSA-2099-summary","modified":"2099-01-01T00:00:00Z","aliases":["CVE-2099-0001"],"affected":[{"package":{"ecosystem":"npm","name":"example"}}]}"#.to_owned(),
+        })
+        .await
+        .unwrap();
+    let details = database
+        .cve_details(&["CVE-2099-0001".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(
+        details[0].as_ref().unwrap().osv_advisories[0]
+            .package_summary
+            .as_deref(),
+        Some("npm:example")
+    );
+}
+
+#[tokio::test]
+async fn date_bounds_cover_the_whole_day_and_honor_offsets() {
+    let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    database.initialize().await.unwrap();
+    database
+        .import_cve_raw_json(
+            cve_with_affected("CVE-2099-0001", "").replace("T00:00:00Z", "T12:00:00Z"),
+        )
+        .await
+        .unwrap();
+    for (since, until, expected) in [
+        (None, Some("2099-01-01"), 1),
+        (None, Some("2098-12-31"), 0),
+        (None, Some("2099-01-01T20:00:00+09:00"), 0),
+        (Some("2099-01-01T20:00:00+09:00"), None, 1),
+    ] {
+        let filters = SqlxCveSearch {
+            published_since: since.map(str::to_owned),
+            published_until: until.map(str::to_owned),
+            ..Default::default()
+        };
+        let rows = database
+            .search_cves_advanced(filters, false, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), expected, "{since:?}..{until:?}");
+    }
+    let rows = database
+        .search_cves_by_dates(
+            Some("2099-01-01T20:00:00+09:00".to_owned()),
+            None,
+            false,
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+#[tokio::test]
+async fn scoped_osv_pages_and_counts_agree_for_every_filter() {
+    let database = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    database.initialize().await.unwrap();
+    let record = |id: &str, summary: &str, packages: &str| OsvRawRecord {
+        source_path: None,
+        raw_json: format!(
+            r#"{{"schema_version":"1.8.0","id":"{id}","modified":"2099-01-01T00:00:00Z","summary":"{summary}","affected":[{packages}]}}"#
+        ),
+    };
+    database
+        .import_osv_records(vec![
+            record(
+                "GHSA-2099-one",
+                "remote overflow",
+                r#"{"package":{"ecosystem":"PyPI","name":"Foo.Bar"}},{"package":{"ecosystem":"npm","name":"foo-bar"}}"#,
+            ),
+            record(
+                "RUSTSEC-2099-0001",
+                "local overflow",
+                r#"{"package":{"ecosystem":"crates.io","name":"foo"}}"#,
+            ),
+            record("GHSA-2099-two", "remote leak", ""),
+        ])
+        .await
+        .unwrap();
+    let (one, two, rust) = ("GHSA-2099-one", "GHSA-2099-two", "RUSTSEC-2099-0001");
+    let ghsa = ["GHSA".to_owned()];
+    let pypi = ["PyPI".to_owned()];
+    let any = OsvPackageFilter::Any;
+    type Case<'a> = (
+        Option<&'a str>,
+        &'a [String],
+        Option<&'a [String]>,
+        OsvPackageFilter<'a>,
+        Vec<&'a str>,
+    );
+    let cases: Vec<Case<'_>> = vec![
+        (None, &[], None, any, vec![one, two, rust]),
+        (None, &[], Some(&[]), any, vec![one, two, rust]),
+        (Some("overflow"), &[], None, any, vec![one, rust]),
+        (Some("overflow remote"), &[], None, any, vec![one]),
+        (None, &ghsa, None, any, vec![one, two]),
+        (None, &[], Some(&pypi), any, vec![one]),
+        (
+            None,
+            &[],
+            None,
+            OsvPackageFilter::Exact("foo_bar"),
+            vec![one],
+        ),
+        (
+            None,
+            &[],
+            None,
+            OsvPackageFilter::Contains("foo"),
+            vec![one, rust],
+        ),
+        (
+            Some("overflow"),
+            &ghsa,
+            Some(&pypi),
+            OsvPackageFilter::Contains("foo"),
+            vec![one],
+        ),
+        (
+            Some("leak"),
+            &[],
+            None,
+            OsvPackageFilter::Contains("foo"),
+            vec![],
+        ),
+    ];
+    for (index, (query, families, ecosystems, package, expected)) in cases.into_iter().enumerate() {
+        let sort = CveSummarySortOrder::CveIdAsc;
+        let (rows, count) = match package {
+            OsvPackageFilter::Any => (
+                database
+                    .search_osv_summaries_scoped_sorted(query, families, ecosystems, sort, 10, 0)
+                    .await,
+                database
+                    .count_osv_summaries_scoped(query, families, ecosystems)
+                    .await,
+            ),
+            OsvPackageFilter::Exact(name) => (
+                database
+                    .search_osv_summaries_scoped_by_exact_package_sorted(
+                        query, families, ecosystems, name, sort, 10, 0,
+                    )
+                    .await,
+                database
+                    .count_osv_summaries_scoped_by_exact_package(query, families, ecosystems, name)
+                    .await,
+            ),
+            OsvPackageFilter::Contains(name) => (
+                database
+                    .search_osv_summaries_scoped_by_package_and_text_sorted(
+                        query, families, ecosystems, name, sort, 10, 0,
+                    )
+                    .await,
+                database
+                    .count_osv_summaries_scoped_by_package_and_text(
+                        query, families, ecosystems, name,
+                    )
+                    .await,
+            ),
+        };
+        let ids = rows
+            .unwrap()
+            .into_iter()
+            .map(|row| row.osv_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected, "case {index}");
+        assert_eq!(count.unwrap(), expected.len() as u64, "case {index}");
+    }
+}
+
+/// Selective filters start from their matching IDs while broad ones walk a date index. Both
+/// statements must return the rows, order, and count of a plain per-row evaluation.
+#[tokio::test]
+async fn advanced_search_plans_return_identical_pages_and_counts() {
+    use super::cve::{cve_count_query, cve_page_query};
+    use super::cve_filter::PreparedCveFilters;
+
+    const SORT_ORDERS: [CveSummarySortOrder; 10] = [
+        CveSummarySortOrder::PublishedAsc,
+        CveSummarySortOrder::PublishedDesc,
+        CveSummarySortOrder::UpdatedAsc,
+        CveSummarySortOrder::UpdatedDesc,
+        CveSummarySortOrder::CveIdAsc,
+        CveSummarySortOrder::CveIdDesc,
+        CveSummarySortOrder::RelationRankAsc,
+        CveSummarySortOrder::RelationRankDesc,
+        CveSummarySortOrder::ScoreAsc,
+        CveSummarySortOrder::ScoreDesc,
+    ];
+
+    let db = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    db.initialize_schema().await.unwrap();
+    db.writer
+        .with_connection(|connection| {
+            Box::pin(async move {
+                // Identifier widths, dates, and child rows deliberately follow different cycles.
+                sqlx::raw_sql(
+                    "INSERT INTO cwe(id) VALUES (20),(79);
+                     INSERT INTO capec(id,name,description,status,abstraction) VALUES (63,'','','','');
+                     INSERT INTO capec_cwe VALUES (63,79,0);
+                     INSERT INTO kev_raw_records(id,record_id,fetched_at,content_hash,raw_json) VALUES (1,'r','','','{}');
+                     WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300)
+                     INSERT INTO cve(id,cve_id,state,published_at,updated_at,serial,title,reference_text,raw_json)
+                     SELECT i, 'CVE-' || (2020+i%3) || '-' || (9900+i), i%7=0,
+                            printf('2024-01-%02dT00:00:00.000Z', 1+i%28), printf('2024-02-%02dT00:00:00.000Z', 1+i%23),
+                            0, CASE WHEN i%2 THEN 'alpha' ELSE 'beta' END, '', '{}' FROM n;
+                     INSERT INTO cve_summary_fts(rowid,cve_id,title) SELECT id,cve_id,title FROM cve;
+                     INSERT INTO cve_cwe SELECT id,79 FROM cve WHERE id%3=0;
+                     INSERT INTO cve_cwe SELECT id,20 FROM cve WHERE id%6=0;
+                     INSERT INTO cve_cvss(cve_db_id,version,base_score,base_severity,raw_json)
+                     SELECT id,'3.1',id%10,CASE WHEN id%10>=5 THEN 'HIGH' ELSE 'LOW' END,'{}' FROM cve WHERE id%4<>0;
+                     INSERT INTO cve_cvss(cve_db_id,version,base_score,base_severity,raw_json)
+                     SELECT id,'2.0',9.5,'HIGH','{}' FROM cve WHERE id%11=0;
+                     INSERT INTO cve_affected(cve_db_id,vendor,product,version_text,raw_json)
+                     SELECT id,'acme','widget','','[]' FROM cve WHERE id%5<3;
+                     INSERT INTO cve_affected(cve_db_id,vendor,product,version_text,raw_json)
+                     SELECT id,'acme','gadget','','[]' FROM cve WHERE id%5<2;
+                     INSERT INTO kev_entries(cve_id,fetched_at,raw_record_id) SELECT cve_id,'',1 FROM cve WHERE id%9=0;
+                     INSERT INTO ssvc_assessments(cve_id,provider,role,version,assessed_at,exploitation,fetched_at,raw_json)
+                     SELECT cve_id,'p','r','','','active','','{}' FROM cve WHERE id%8<3;",
+                )
+                .execute(connection)
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let active = crate::SsvcSearch {
+        exploitation: Some(crate::SsvcExploitation::Active),
+        ..Default::default()
+    };
+    let high = SqlxCvssSearch {
+        min_score: Some(6.0),
+        severity: Some("high".to_owned()),
+        ..Default::default()
+    };
+    // Each case pairs filters with the same condition evaluated from the generator's cycles.
+    type Matches = fn(i64) -> bool;
+    let cases: Vec<(SqlxCveSearch, bool, Matches)> = vec![
+        (SqlxCveSearch::default(), false, |_| true),
+        (SqlxCveSearch::default(), true, |i| i % 9 == 0),
+        (
+            SqlxCveSearch {
+                text: Some("alpha".to_owned()),
+                ..Default::default()
+            },
+            false,
+            |i| i % 2 == 1,
+        ),
+        (
+            SqlxCveSearch {
+                text: Some("alpha".to_owned()),
+                cwe_ids: vec!["CWE-79".to_owned()],
+                product_exact: Some("widget".to_owned()),
+                ssvc: active.clone(),
+                ..Default::default()
+            },
+            false,
+            |i| i % 2 == 1 && i % 3 == 0 && i % 5 < 3 && i % 8 < 3,
+        ),
+        (
+            SqlxCveSearch {
+                cwe_ids: vec!["CWE-79".to_owned(), "CWE-20".to_owned()],
+                ..Default::default()
+            },
+            false,
+            |i| i % 3 == 0,
+        ),
+        (
+            SqlxCveSearch {
+                capec_ids: vec!["CAPEC-63".to_owned()],
+                cvss: high.clone(),
+                ..Default::default()
+            },
+            false,
+            |i| i % 3 == 0 && ((i % 4 != 0 && i % 10 >= 6) || i % 11 == 0),
+        ),
+        (
+            SqlxCveSearch {
+                cvss: high,
+                ..Default::default()
+            },
+            false,
+            |i| (i % 4 != 0 && i % 10 >= 6) || i % 11 == 0,
+        ),
+        (
+            SqlxCveSearch {
+                cvss: SqlxCvssSearch {
+                    version: Some("2.0".to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            false,
+            |i| i % 11 == 0,
+        ),
+        (
+            SqlxCveSearch {
+                vendor_like: Some("%acm%".to_owned()),
+                product_exact: Some("widget".to_owned()),
+                published_since: Some("2024-01-10".to_owned()),
+                ..Default::default()
+            },
+            true,
+            |i| i % 5 < 3 && i % 28 >= 9 && i % 9 == 0,
+        ),
+        (
+            SqlxCveSearch {
+                ssvc: active,
+                updated_since: Some("2024-02-08".to_owned()),
+                published_since: Some("2024-01-10".to_owned()),
+                ..Default::default()
+            },
+            false,
+            |i| i % 8 < 3 && i % 28 >= 9 && i % 23 >= 7,
+        ),
+        (
+            SqlxCveSearch {
+                cve_id_prefix: Some("CVE-2021-".to_owned()),
+                product_like: Some("%gadget%".to_owned()),
+                ..Default::default()
+            },
+            false,
+            |i| i % 3 == 1 && i % 5 < 2,
+        ),
+    ];
+
+    for (index, (filters, kev_only, matches)) in cases.into_iter().enumerate() {
+        for include_rejected in [false, true] {
+            let mut expected = (1..=300)
+                .filter(|&i| matches(i) && (include_rejected || i % 7 != 0))
+                .map(|i| format!("CVE-{}-{}", 2020 + i % 3, 9900 + i))
+                .collect::<Vec<_>>();
+            expected.sort();
+            for sort_order in SORT_ORDERS {
+                let context = format!("case {index}, {sort_order:?}, rejected={include_rejected}");
+                let filters = SqlxCveSearch {
+                    sort_order,
+                    ..filters.clone()
+                };
+                // Skipping the candidate lookup selects the statement used for broad filters.
+                let mut broad =
+                    PreparedCveFilters::new(filters.clone(), include_rejected, kev_only).unwrap();
+                if filters.text.is_some() {
+                    broad.assume_common_text();
+                }
+                let (rows, tail, counts): (Vec<SqlxCveSummary>, Vec<SqlxCveSummary>, Vec<i64>) = db
+                    .writer
+                    .with_connection(|connection| {
+                        Box::pin(async move {
+                            let rows = cve_page_query(&broad, 1000, 0)
+                                .build_query_as()
+                                .fetch_all(&mut *connection)
+                                .await?;
+                            let tail = cve_page_query(&broad, 7, 5)
+                                .build_query_as()
+                                .fetch_all(&mut *connection)
+                                .await?;
+                            let mut counts = Vec::new();
+                            for has_rejected_index in [false, true] {
+                                counts.push(
+                                    cve_count_query(&broad, has_rejected_index)
+                                        .build_query_scalar()
+                                        .fetch_one(&mut *connection)
+                                        .await?,
+                                );
+                            }
+                            Ok((rows, tail, counts))
+                        })
+                    })
+                    .await
+                    .unwrap();
+                let selective = db
+                    .search_cves_advanced_with_kev(
+                        filters.clone(),
+                        include_rejected,
+                        kev_only,
+                        1000,
+                        0,
+                    )
+                    .await
+                    .unwrap();
+                let rows = rows.iter().map(summary_key).collect::<Vec<_>>();
+                assert_eq!(
+                    rows,
+                    selective.iter().map(summary_key).collect::<Vec<_>>(),
+                    "{context}"
+                );
+                assert_eq!(
+                    tail.iter().map(summary_key).collect::<Vec<_>>(),
+                    rows.iter().skip(5).take(7).cloned().collect::<Vec<_>>(),
+                    "{context}"
+                );
+                match sort_order {
+                    CveSummarySortOrder::UpdatedAsc => {
+                        assert!(rows.is_sorted_by_key(|row| row.2.clone()), "{context}")
+                    }
+                    CveSummarySortOrder::PublishedAsc => {
+                        assert!(rows.is_sorted_by_key(|row| row.1.clone()), "{context}")
+                    }
+                    _ => {}
+                }
+                let mut ids = rows.into_iter().map(|row| row.0).collect::<Vec<_>>();
+                ids.sort();
+                assert_eq!(ids, expected, "{context}");
+                assert_eq!(counts, [expected.len() as i64; 2], "{context}");
+                assert_eq!(
+                    db.count_cves_advanced_with_kev(filters, include_rejected, kev_only)
+                        .await
+                        .unwrap(),
+                    expected.len() as u64,
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// `cve` rows embed the raw record, so exact counts of broad filters must stay on indexes.
+#[tokio::test]
+async fn broad_counts_read_only_indexes() {
+    use super::{cve::cve_count_query, cve_filter::PreparedCveFilters};
+
+    let db = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    db.initialize_schema().await.unwrap();
+    let filters = PreparedCveFilters::new(
+        SqlxCveSearch {
+            cwe_ids: vec!["CWE-79".to_owned()],
+            ..Default::default()
+        },
+        false,
+        false,
+    )
+    .unwrap();
+    let plan: Vec<String> = db
+        .writer
+        .with_connection(|connection| {
+            Box::pin(async move {
+                let statement = format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    cve_count_query(&filters, true).into_sql().as_str()
+                );
+                sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .fetch_all(connection)
+                    .await?
+                    .iter()
+                    .map(|row| row.try_get("detail"))
+                    .collect()
+            })
+        })
+        .await
+        .unwrap();
+    for expected in [
+        "SCAN c USING COVERING INDEX idx_cve_published_at_cve_id",
+        "USING COVERING INDEX idx_cve_rejected",
+    ] {
+        assert!(plan.iter().any(|step| step.contains(expected)), "{plan:#?}");
+    }
+}
+
+/// The optional search indexes may only change speed, never which rows a search returns.
+#[tokio::test]
+async fn optional_search_indexes_do_not_change_results() {
+    async fn snapshot(db: &SqlxDatabase) -> Vec<String> {
+        let mut output = Vec::new();
+        for include_rejected in [false, true] {
+            let scope = CveStateScope::from_include_rejected(include_rejected);
+            for (limit, offset) in [(200, 0), (3, 2)] {
+                for (vendor, product, exact, exclude) in [
+                    (None, Some("widget"), false, false),
+                    (None, Some("widget"), false, true),
+                    (None, Some("widget"), true, false),
+                    (Some("acme"), None, false, false),
+                    (Some("Acme"), None, true, true),
+                    (Some("acme"), Some("wid"), false, false),
+                    (None, Some("absent"), false, false),
+                ] {
+                    let rows = db
+                        .search_cves_by_affected(
+                            vendor.map(str::to_owned),
+                            product.map(str::to_owned),
+                            exact,
+                            exclude,
+                            include_rejected,
+                            limit,
+                            offset,
+                        )
+                        .await
+                        .unwrap();
+                    output.push(format!(
+                        "{:?}",
+                        rows.iter().map(summary_key).collect::<Vec<_>>()
+                    ));
+                }
+                for (vendor, vendor_exact) in
+                    [(None, false), (Some("cm"), false), (Some("Acme"), true)]
+                {
+                    let rows = db
+                        .search_cves_by_affected_product_key(
+                            vendor.map(str::to_owned),
+                            vendor_exact,
+                            "Widget_Pro".to_owned(),
+                            true,
+                            include_rejected,
+                            limit,
+                            offset,
+                        )
+                        .await
+                        .unwrap();
+                    output.push(format!(
+                        "{:?}",
+                        rows.iter().map(summary_key).collect::<Vec<_>>()
+                    ));
+                }
+                let rows = db
+                    .search_cves_by_cvss(
+                        SqlxCvssSearch {
+                            min_score: Some(3.0),
+                            severity: Some("high".to_owned()),
+                            ..Default::default()
+                        },
+                        include_rejected,
+                        limit,
+                        offset,
+                    )
+                    .await
+                    .unwrap();
+                output.push(format!(
+                    "{:?}",
+                    rows.iter().map(summary_key).collect::<Vec<_>>()
+                ));
+                let rows = db
+                    .search_cve_summaries_by_affected_component_with_state_scope(
+                        SqlxAffectedComponentSearch {
+                            vendor: Some("acme".to_owned()),
+                            component: "widget".to_owned(),
+                            published_since: Some("2024-01-05T00:00:00Z".to_owned()),
+                            updated_since: None,
+                            state_scope: scope,
+                            limit: limit as u64,
+                            offset: offset as u64,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                output.push(format!(
+                    "{:?}",
+                    rows.iter().map(|row| &row.cve_id).collect::<Vec<_>>()
+                ));
+                let rows = db
+                    .search_cve_risk_by_epss(Some(0.2), None, scope, limit as u64, offset as u64)
+                    .await
+                    .unwrap();
+                output.push(format!("{rows:?}"));
+            }
+            for (vendor, product) in [
+                (Some("acme"), None),
+                (None, Some("widget")),
+                (Some("acme"), Some("pro")),
+            ] {
+                let count = db
+                    .count_cve_summaries_by_vendor_product_with_state_scope(vendor, product, scope)
+                    .await
+                    .unwrap();
+                output.push(count.to_string());
+            }
+        }
+        let status = db.database_status_enriched().await.unwrap().cve;
+        output.push(format!(
+            "{} {} {}",
+            status.cve_count, status.published_count, status.rejected_count
+        ));
+        output
+    }
+
+    let db = SqlxDatabase::connect("sqlite::memory:").await.unwrap();
+    db.initialize_schema().await.unwrap();
+    db.writer
+        .with_connection(|connection| {
+            Box::pin(async move {
+                sqlx::raw_sql(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<120)
+                     INSERT INTO cve (id,cve_id,state,published_at,updated_at,serial,title,reference_text,raw_json)
+                     SELECT i,'CVE-2024-'||(1000+i),i%6=0,printf('2024-01-%02dT00:00:00Z',1+i%20),printf('2024-02-%02dT00:00:00Z',1+i%9),0,'t','','{}' FROM n;
+                     INSERT INTO cve_affected (cve_db_id,vendor,product,package_name,collection_url,version_text,raw_json)
+                     SELECT id,CASE id%4 WHEN 0 THEN 'Acme' WHEN 1 THEN 'acme' WHEN 2 THEN 'Other' END,
+                            CASE id%5 WHEN 0 THEN 'widget' WHEN 1 THEN 'widget pro' WHEN 2 THEN 'superwidgets' WHEN 3 THEN 'gadget' END,
+                            CASE id%7 WHEN 0 THEN 'widget-pro' WHEN 1 THEN 'Widget' WHEN 2 THEN '' END,
+                            CASE id%3 WHEN 0 THEN 'https://wordpress.org/plugins' WHEN 1 THEN 'https://pypi.org' END,'','[]' FROM cve;
+                     INSERT INTO cve_affected (cve_db_id,vendor,product,version_text,raw_json)
+                     SELECT id,'Acme','WIDGET.PRO','','[]' FROM cve WHERE id%8=0;
+                     INSERT INTO cve_cvss (cve_db_id,version,base_score,base_severity,raw_json)
+                     SELECT id,'3.1',CASE WHEN id%10 THEN id%10 END,CASE id%3 WHEN 0 THEN 'HIGH' WHEN 1 THEN 'high' ELSE 'LOW' END,'' FROM cve;
+                     INSERT INTO cve_cvss (cve_db_id,version,base_score,base_severity,raw_json)
+                     SELECT id,'4.0',id%10,'HIGH','' FROM cve WHERE id%2;
+                     INSERT INTO epss_raw_records (id,score_date,fetched_at,content_hash,raw_csv) VALUES (1,'d','f','h','');
+                     INSERT INTO epss_current (cve_id,epss,percentile,fetched_at,raw_record_id)
+                     SELECT cve_id,(id%11)/10.0,(id%13)/12.0,'f',1 FROM cve;",
+                )
+                .execute(connection)
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    db.rebuild_cve_search().await.unwrap();
+
+    let indexed = snapshot(&db).await;
+    assert!(indexed.iter().filter(|rows| rows.len() > 2).count() > indexed.len() / 2);
+    let names = crate::database::schema::OPTIONAL_SEARCH_INDEXES
+        .map(|(_, sql)| sql.split_whitespace().nth(5).unwrap());
+    db.writer
+        .with_connection(|connection| {
+            Box::pin(async move {
+                for name in names {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP INDEX {name}")))
+                        .execute(&mut *connection)
+                        .await?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(snapshot(&db).await, indexed);
+    // Databases from earlier versions stay valid and can gain the indexes later.
+    db.check_required_schema().await.unwrap();
+    db.ensure_search_indexes().await.unwrap();
+    assert_eq!(snapshot(&db).await, indexed);
+}
+
+fn summary_key(row: &SqlxCveSummary) -> (String, String, String) {
+    (
+        row.cve_id.clone(),
+        row.published_at.clone(),
+        row.updated_at.clone(),
+    )
 }

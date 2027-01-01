@@ -1,5 +1,9 @@
+use super::cve_filter::{CveDriver, PreparedCveFilters};
+use super::osv_query::OSV_SUMMARY_COLUMNS;
 use super::ssvc::replace_ssvc_for_cves;
 use super::*;
+use crate::database::timestamps::search_lower_bound;
+use qanvuli_models::ssvc::assessments_from_cve;
 
 impl SqlxDatabase {
     pub async fn find_cve_summary_with_detail_with_state_scope(
@@ -13,7 +17,7 @@ impl SqlxDatabase {
             .map(CveSummaryWithDetail::from))
     }
 
-    /// Closes the writer before database replacement.
+    /// Finds a CVE by its public identifier.
     pub async fn find_cve_summary(
         &self,
         cve_id: &str,
@@ -65,10 +69,23 @@ impl SqlxDatabase {
         let Some(query) = fts_query(query) else {
             return Ok(Vec::new());
         };
-        self.writer.with_connection(|connection| Box::pin(async move {
-            sqlx::query_as("SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve_summary_fts AS fts JOIN cve AS c ON c.cve_id=fts.cve_id WHERE cve_summary_fts MATCH ? AND (? OR c.state=0) ORDER BY bm25(cve_summary_fts), c.updated_at DESC LIMIT ?")
-                .bind(query).bind(include_rejected).bind(limit.max(1)).fetch_all(connection).await
-        })).await
+        self.search_cves_by_relevance(query, CveDriver::Updated, include_rejected, limit, 0)
+            .await
+    }
+
+    /// Searches the CVE FTS index, listing newer publications first among equally relevant CVEs.
+    pub(crate) async fn search_cves_free_text(
+        &self,
+        query: &str,
+        include_rejected: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<SqlxCveSummary>, sqlx::Error> {
+        let Some(query) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        self.search_cves_by_relevance(query, CveDriver::Published, include_rejected, limit, offset)
+            .await
     }
 
     /// Searches only the normalized CVE reference projection, not title or description text.
@@ -83,10 +100,35 @@ impl SqlxDatabase {
             return Ok(Vec::new());
         };
         let query = format!("reference_text : ({query})");
-        self.writer.with_connection(|connection| Box::pin(async move {
-            sqlx::query_as("SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve_summary_fts AS fts JOIN cve AS c ON c.cve_id=fts.cve_id WHERE cve_summary_fts MATCH ? AND (? OR c.state=0) ORDER BY bm25(cve_summary_fts), c.updated_at DESC LIMIT ? OFFSET ?")
-                .bind(query).bind(include_rejected).bind(limit.max(1)).bind(offset.max(0)).fetch_all(connection).await
-        })).await
+        self.search_cves_by_relevance(query, CveDriver::Updated, include_rejected, limit, offset)
+            .await
+    }
+
+    async fn search_cves_by_relevance(
+        &self,
+        fts_query: String,
+        tie_order: CveDriver,
+        include_rejected: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<SqlxCveSummary>, sqlx::Error> {
+        self.writer
+            .with_connection(|connection| {
+                Box::pin(async move {
+                    let mut hits = start_ranked_page(&mut *connection, tie_order).await?;
+                    hits.push("SELECT rowid AS id, bm25(cve_summary_fts) AS rank FROM cve_summary_fts WHERE cve_summary_fts MATCH ")
+                        .push_bind(fts_query)
+                        .push(" LIMIT -1");
+                    let ties = if tie_order == CveDriver::Published {
+                        "c.published_at DESC, c.cve_id"
+                    } else {
+                        "c.updated_at DESC, c.id"
+                    };
+                    push_ranked_page_end(&mut hits, ties, include_rejected, limit, offset);
+                    hits.build_query_as().fetch_all(connection).await
+                })
+            })
+            .await
     }
 
     /// Lists recent CVEs using canonical UTC timestamps.
@@ -126,7 +168,9 @@ impl SqlxDatabase {
         let ids = serde_json::to_string(&ids)
             .map_err(|error| sqlx::Error::Protocol(format!("failed to encode CWE IDs: {error}")))?;
         self.writer.with_connection(|connection| Box::pin(async move {
-            sqlx::query_as("SELECT DISTINCT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve AS c JOIN cve_cwe ON cve_cwe.cve_db_id=c.id WHERE cve_cwe.cwe_id IN (SELECT value FROM json_each(?)) AND (? OR c.state=0) ORDER BY c.updated_at DESC, c.cve_id DESC LIMIT ? OFFSET ?")
+            // The update index already yields this order, so the walk stops once the page is full
+            // and reads only `cve` rows whose ID belongs to a matching CWE.
+            sqlx::query_as("SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve AS c INDEXED BY idx_cve_updated_at_cve_id WHERE c.id IN (SELECT cve_db_id FROM cve_cwe WHERE cwe_id IN (SELECT value FROM json_each(?))) AND (? OR c.state=0) ORDER BY c.updated_at DESC, c.cve_id DESC LIMIT ? OFFSET ?")
                 .bind(ids).bind(include_rejected).bind(limit.max(1)).bind(offset.max(0)).fetch_all(connection).await
         })).await
     }
@@ -190,11 +234,14 @@ impl SqlxDatabase {
             .and_then(fts_query)
             .map(|query| format!("product_text : ({query})"));
         self.writer.with_connection(|connection| Box::pin(async move {
-            if let Some(product_fts) = product_fts {
-                // Exact and word-boundary product matches always sort ahead of plain substring
-                // matches. The existing affected FTS projection can therefore produce the page
-                // without scanning every affected row when it contains enough high-rank matches.
-                let fast: Vec<SqlxCveSummary> = sqlx::query_as("SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve_affected_summary_fts AS fts CROSS JOIN cve AS c ON c.cve_id=fts.cve_id JOIN cve_affected AS affected ON affected.cve_db_id=c.id WHERE cve_affected_summary_fts MATCH ? AND (? OR c.state=0) AND (? OR affected.collection_url NOT LIKE '%wordpress.org%') AND (? IS NULL OR CASE WHEN ? THEN affected.vendor=? ELSE affected.vendor LIKE ? END) AND (? IS NULL OR CASE WHEN ? THEN (affected.product=? OR affected.package_name=?) ELSE (affected.product LIKE ? OR affected.package_name LIKE ?) END) GROUP BY c.id HAVING MIN(CASE WHEN ? IS NULL THEN 0 WHEN affected.product=? OR affected.package_name=? THEN 0 WHEN affected.product LIKE ? || ' %' OR affected.product LIKE '% ' || ? OR affected.product LIKE ? || '-%' OR affected.product LIKE '%-' || ? OR affected.package_name LIKE ? || ' %' OR affected.package_name LIKE '% ' || ? OR affected.package_name LIKE ? || '-%' OR affected.package_name LIKE '%-' || ? THEN 1 ELSE 2 END) < 2 ORDER BY MIN(CASE WHEN ? IS NULL THEN 0 WHEN affected.product=? OR affected.package_name=? THEN 0 WHEN affected.product LIKE ? || ' %' OR affected.product LIKE '% ' || ? OR affected.product LIKE ? || '-%' OR affected.product LIKE '%-' || ? OR affected.package_name LIKE ? || ' %' OR affected.package_name LIKE '% ' || ? OR affected.package_name LIKE ? || '-%' OR affected.package_name LIKE '%-' || ? THEN 1 ELSE 2 END), c.updated_at DESC, c.cve_id DESC LIMIT ? OFFSET ?")
+            // Without the optional name index, matching names means reading every affected row.
+            // Exact and word-boundary product matches always sort ahead of plain substring
+            // matches, so the affected FTS projection can still produce the page when it contains
+            // enough high-rank matches.
+            if let Some(product_fts) = product_fts
+                && !has_index(&mut *connection, AFFECTED_NAMES_INDEX).await?
+            {
+                let fast: Vec<SqlxCveSummary> = sqlx::query_as("SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve_affected_summary_fts AS fts CROSS JOIN cve AS c ON c.id=fts.rowid JOIN cve_affected AS affected ON affected.cve_db_id=c.id WHERE cve_affected_summary_fts MATCH ? AND (? OR c.state=0) AND (? OR COALESCE(affected.collection_url, '') NOT LIKE '%wordpress.org%') AND (? IS NULL OR CASE WHEN ? THEN affected.vendor=? ELSE affected.vendor LIKE ? END) AND (? IS NULL OR CASE WHEN ? THEN (affected.product=? OR affected.package_name=?) ELSE (affected.product LIKE ? OR affected.package_name LIKE ?) END) GROUP BY c.id HAVING MIN(CASE WHEN ? IS NULL THEN 0 WHEN affected.product=? OR affected.package_name=? THEN 0 WHEN affected.product LIKE ? || ' %' OR affected.product LIKE '% ' || ? OR affected.product LIKE ? || '-%' OR affected.product LIKE '%-' || ? OR affected.package_name LIKE ? || ' %' OR affected.package_name LIKE '% ' || ? OR affected.package_name LIKE ? || '-%' OR affected.package_name LIKE '%-' || ? THEN 1 ELSE 2 END) < 2 ORDER BY MIN(CASE WHEN ? IS NULL THEN 0 WHEN affected.product=? OR affected.package_name=? THEN 0 WHEN affected.product LIKE ? || ' %' OR affected.product LIKE '% ' || ? OR affected.product LIKE ? || '-%' OR affected.product LIKE '%-' || ? OR affected.package_name LIKE ? || ' %' OR affected.package_name LIKE '% ' || ? OR affected.package_name LIKE ? || '-%' OR affected.package_name LIKE '%-' || ? THEN 1 ELSE 2 END), c.updated_at DESC, c.cve_id DESC LIMIT ? OFFSET ?")
                     .bind(product_fts)
                     .bind(include_rejected)
                     .bind(!exclude_wordpress_collection)
@@ -209,17 +256,24 @@ impl SqlxDatabase {
                     return Ok(fast);
                 }
             }
-            // SQLite otherwise prefers the CVE ordering side of this join and performs an
-            // indexed affected-row lookup for every CVE. CROSS JOIN fixes the loop order so the
-            // affected projection is scanned once and only matching CVEs are loaded and sorted.
-            sqlx::query_as("SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve_affected AS affected CROSS JOIN cve AS c ON c.id=affected.cve_db_id WHERE (? OR c.state=0) AND (? OR affected.collection_url NOT LIKE '%wordpress.org%') AND (? IS NULL OR CASE WHEN ? THEN affected.vendor=? ELSE affected.vendor LIKE ? END) AND (? IS NULL OR CASE WHEN ? THEN (affected.product=? OR affected.package_name=?) ELSE (affected.product LIKE ? OR affected.package_name LIKE ?) END) GROUP BY c.id ORDER BY MIN(CASE WHEN ? IS NULL THEN 0 WHEN affected.product=? OR affected.package_name=? THEN 0 WHEN affected.product LIKE ? || ' %' OR affected.product LIKE '% ' || ? OR affected.product LIKE ? || '-%' OR affected.product LIKE '%-' || ? OR affected.package_name LIKE ? || ' %' OR affected.package_name LIKE '% ' || ? OR affected.package_name LIKE ? || '-%' OR affected.package_name LIKE '%-' || ? THEN 1 ELSE 2 END), c.updated_at DESC, c.cve_id DESC LIMIT ? OFFSET ?")
-                .bind(include_rejected)
-                .bind(!exclude_wordpress_collection)
-                .bind(&vendor).bind(exact).bind(&vendor).bind(&vendor)
-                .bind(&product).bind(exact).bind(&product).bind(&product).bind(&product).bind(&product)
-                .bind(&product_rank).bind(&product_rank).bind(&product_rank)
-                .bind(&product_rank).bind(&product_rank).bind(&product_rank).bind(&product_rank).bind(&product_rank).bind(&product_rank).bind(&product_rank).bind(&product_rank)
-                .bind(limit.max(1)).bind(offset.max(0)).fetch_all(connection).await
+            let mut query = start_ranked_page(&mut *connection, CveDriver::Updated).await?;
+            query.push("SELECT affected.cve_db_id AS id, MIN(");
+            push_product_rank(&mut query, product_rank.as_deref());
+            query.push(") AS rank");
+            let names = optional_index_hint(&mut *connection, AFFECTED_NAMES_INDEX).await?;
+            push_affected_source(&mut query, names, vendor.as_deref(), exact, exclude_wordpress_collection);
+            if let Some(product) = &product {
+                let operator = if exact { "=" } else { " LIKE " };
+                query
+                    .push(format!(" AND (affected.product{operator}"))
+                    .push_bind(product.clone())
+                    .push(format!(" OR affected.package_name{operator}"))
+                    .push_bind(product.clone())
+                    .push(")");
+            }
+            query.push(GROUP_AFFECTED_BY_CVE);
+            push_ranked_page_end(&mut query, NEWEST_UPDATE_FIRST, include_rejected, limit, offset);
+            query.build_query_as().fetch_all(connection).await
         })).await
     }
 
@@ -247,24 +301,73 @@ impl SqlxDatabase {
         self.writer
             .with_connection(|connection| {
                 Box::pin(async move {
-                    let product = sql_normalized_cve_component_name("affected.product");
-                    let package = sql_normalized_cve_component_name("affected.package_name");
-                    let statement = format!(
-                        "SELECT c.cve_id,c.state,c.published_at,c.updated_at,c.title,c.description_en FROM cve_affected AS affected CROSS JOIN cve AS c ON c.id=affected.cve_db_id WHERE (? OR c.state=0) AND (? OR affected.collection_url NOT LIKE '%wordpress.org%') AND (? IS NULL OR CASE WHEN ? THEN affected.vendor=? ELSE affected.vendor LIKE ? END) AND ({product}=? OR {package}=?) GROUP BY c.id ORDER BY c.updated_at DESC,c.cve_id DESC LIMIT ? OFFSET ?"
+                    let mut query = start_ranked_page(&mut *connection, CveDriver::Updated).await?;
+                    query.push("SELECT affected.cve_db_id AS id, 0 AS rank");
+                    let names = optional_index_hint(&mut *connection, AFFECTED_NAMES_INDEX).await?;
+                    push_affected_source(
+                        &mut query,
+                        names,
+                        vendor.as_deref(),
+                        vendor_exact,
+                        exclude_wordpress_collection,
                     );
-                    sqlx::query_as(sqlx::AssertSqlSafe(statement))
-                        .bind(include_rejected)
-                        .bind(!exclude_wordpress_collection)
-                        .bind(&vendor)
-                        .bind(vendor_exact)
-                        .bind(&vendor)
-                        .bind(&vendor)
-                        .bind(&product_key)
-                        .bind(&product_key)
-                        .bind(limit.max(1))
-                        .bind(offset.max(0))
-                        .fetch_all(connection)
-                        .await
+                    query
+                        .push(" AND (")
+                        .push(sql_normalized_cve_component_name("affected.product"))
+                        .push("=")
+                        .push_bind(product_key.clone())
+                        .push(" OR ")
+                        .push(sql_normalized_cve_component_name("affected.package_name"))
+                        .push("=")
+                        .push_bind(product_key)
+                        .push(")")
+                        .push(GROUP_AFFECTED_BY_CVE);
+                    push_ranked_page_end(
+                        &mut query,
+                        NEWEST_UPDATE_FIRST,
+                        include_rejected,
+                        limit,
+                        offset,
+                    );
+                    query.build_query_as().fetch_all(connection).await
+                })
+            })
+            .await
+    }
+
+    /// Counts CVEs whose affected vendor and product or package contain the given text.
+    pub(crate) async fn count_cves_by_affected(
+        &self,
+        vendor_like: Option<String>,
+        product_like: Option<String>,
+        include_rejected: bool,
+    ) -> Result<u64, sqlx::Error> {
+        self.writer
+            .with_connection(|connection| {
+                Box::pin(async move {
+                    let mut query = QueryBuilder::<Sqlite>::new(
+                        "SELECT COUNT(*) FROM (SELECT affected.cve_db_id AS id",
+                    );
+                    let names = optional_index_hint(&mut *connection, AFFECTED_NAMES_INDEX).await?;
+                    push_affected_source(&mut query, names, vendor_like.as_deref(), false, false);
+                    if let Some(product) = product_like {
+                        query
+                            .push(" AND (affected.product LIKE ")
+                            .push_bind(product.clone())
+                            .push(" OR affected.package_name LIKE ")
+                            .push_bind(product)
+                            .push(")");
+                    }
+                    query.push(GROUP_AFFECTED_BY_CVE).push(") AS hit");
+                    if !include_rejected {
+                        query.push(if has_index(&mut *connection, "idx_cve_rejected").await? {
+                            " WHERE hit.id NOT IN (SELECT id FROM cve INDEXED BY idx_cve_rejected WHERE state<>0)"
+                        } else {
+                            " CROSS JOIN cve AS c ON c.id=hit.id WHERE c.state=0"
+                        });
+                    }
+                    let count: i64 = query.build_query_scalar().fetch_one(connection).await?;
+                    Ok(count.max(0) as u64)
                 })
             })
             .await
@@ -278,15 +381,37 @@ impl SqlxDatabase {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<SqlxCveSummary>, sqlx::Error> {
-        self.writer.with_connection(|connection| Box::pin(async move {
-            sqlx::query_as("SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve AS c JOIN cve_cvss AS cvss ON cvss.cve_db_id=c.id WHERE (? OR c.state=0) AND (? IS NULL OR cvss.base_score >= ?) AND (? IS NULL OR cvss.base_score <= ?) AND (? IS NULL OR UPPER(cvss.base_severity)=UPPER(?)) AND (? IS NULL OR cvss.version=?) GROUP BY c.id ORDER BY MAX(cvss.base_score) DESC, c.updated_at DESC, c.cve_id DESC LIMIT ? OFFSET ?")
-                .bind(include_rejected)
-                .bind(options.min_score).bind(options.min_score)
-                .bind(options.max_score).bind(options.max_score)
-                .bind(&options.severity).bind(&options.severity)
-                .bind(&options.version).bind(&options.version)
-                .bind(limit.max(1)).bind(offset.max(0)).fetch_all(connection).await
-        })).await
+        self.writer
+            .with_connection(|connection| {
+                Box::pin(async move {
+                    let mut query = start_ranked_page(&mut *connection, CveDriver::Updated).await?;
+                    query
+                        .push("SELECT cvss.cve_db_id AS id, -MAX(cvss.base_score) AS rank FROM cve_cvss AS cvss")
+                        .push(optional_index_hint(&mut *connection, "idx_cve_cvss_scores").await?)
+                        .push(" WHERE 1=1");
+                    for (condition, score) in [
+                        (" AND cvss.base_score >= ", options.min_score),
+                        (" AND cvss.base_score <= ", options.max_score),
+                    ] {
+                        if let Some(score) = score {
+                            query.push(condition).push_bind(score);
+                        }
+                    }
+                    if let Some(severity) = options.severity {
+                        query
+                            .push(" AND UPPER(cvss.base_severity)=UPPER(")
+                            .push_bind(severity)
+                            .push(")");
+                    }
+                    if let Some(version) = options.version {
+                        query.push(" AND cvss.version=").push_bind(version);
+                    }
+                    query.push(" GROUP BY cvss.cve_db_id");
+                    push_ranked_page_end(&mut query, NEWEST_UPDATE_FIRST, include_rejected, limit, offset);
+                    query.build_query_as().fetch_all(connection).await
+                })
+            })
+            .await
     }
 
     /// Searches canonical UTC published/updated timestamps.
@@ -298,6 +423,8 @@ impl SqlxDatabase {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<SqlxCveSummary>, sqlx::Error> {
+        let published_since = published_since.as_deref().map(search_lower_bound);
+        let updated_since = updated_since.as_deref().map(search_lower_bound);
         self.writer.with_connection(|connection| Box::pin(async move {
             sqlx::query_as("SELECT cve_id, state, published_at, updated_at, title, description_en FROM cve WHERE (? OR state=0) AND (? IS NULL OR published_at >= ?) AND (? IS NULL OR updated_at >= ?) ORDER BY updated_at DESC, cve_id DESC LIMIT ? OFFSET ?")
                 .bind(include_rejected)
@@ -328,156 +455,18 @@ impl SqlxDatabase {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<SqlxCveSummary>, sqlx::Error> {
-        let cwe_ids = filters
-            .cwe_ids
-            .iter()
-            .filter_map(|value| prefixed_numeric_id(value, "CWE"))
-            .collect::<Vec<_>>();
-        let cwe_ids = (!filters.cwe_ids.is_empty())
-            .then(|| serde_json::to_string(&cwe_ids))
-            .transpose()
-            .map_err(|error| sqlx::Error::Protocol(format!("failed to encode CWE IDs: {error}")))?;
-        let capec_ids = filters
-            .capec_ids
-            .iter()
-            .filter_map(|value| prefixed_numeric_id(value, "CAPEC"))
-            .collect::<Vec<_>>();
-        let capec_ids = (!filters.capec_ids.is_empty())
-            .then(|| serde_json::to_string(&capec_ids))
-            .transpose()
-            .map_err(|error| {
-                sqlx::Error::Protocol(format!("failed to encode CAPEC IDs: {error}"))
-            })?;
-        let text = filters.text.as_deref().and_then(fts_query);
-        let affected_candidates = text.is_none() && filters.cve_id_prefix.is_none() && !kev_only;
-        let unfiltered = text.is_none()
-            && filters.cve_id_prefix.is_none()
-            && filters.cwe_ids.is_empty()
-            && filters.capec_ids.is_empty()
-            && filters.vendor_like.is_none()
-            && filters.product_like.is_none()
-            && filters.vendor_exact.is_none()
-            && filters.product_exact.is_none()
-            && filters.cvss.min_score.is_none()
-            && filters.cvss.max_score.is_none()
-            && filters.cvss.severity.is_none()
-            && filters.cvss.version.is_none()
-            && filters.ssvc.is_empty()
-            && filters.published_since.is_none()
-            && filters.published_until.is_none()
-            && filters.updated_since.is_none()
-            && filters.updated_until.is_none()
-            && !kev_only;
-        let uses_published_order = matches!(
-            filters.sort_order,
-            CveSummarySortOrder::PublishedAsc
-                | CveSummarySortOrder::PublishedDesc
-                | CveSummarySortOrder::RelationRankAsc
-                | CveSummarySortOrder::RelationRankDesc
-        );
-        let use_published_index = if uses_published_order && unfiltered {
-            true
-        } else if uses_published_order && let Some(text) = text.clone() {
-            let candidates: i64 = self.writer.with_connection(|connection| Box::pin(async move {
-                // Only the threshold decision matters here. Counting every FTS hit makes common
-                // terms needlessly scan the complete posting list before the real page query.
-                sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM (SELECT 1 FROM cve_summary_fts WHERE cve_summary_fts MATCH ? LIMIT ?)",
-                )
-                .bind(text)
-                .bind(FTS_PUBLISHED_INDEX_MIN_CANDIDATES)
-                .fetch_one(connection)
-                .await
-            })).await?;
-            candidates >= FTS_PUBLISHED_INDEX_MIN_CANDIDATES
-        } else {
-            false
-        };
-        let use_updated_index = unfiltered
-            && matches!(
-                filters.sort_order,
-                CveSummarySortOrder::UpdatedAsc | CveSummarySortOrder::UpdatedDesc
-            );
-        self.writer.with_connection(|connection| Box::pin(async move {
-            let mut query = QueryBuilder::<Sqlite>::new(if use_published_index {
-                "SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve AS c INDEXED BY idx_cve_published_at_cve_id WHERE 1=1"
-            } else if use_updated_index {
-                "SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve AS c INDEXED BY idx_cve_updated_at_cve_id WHERE 1=1"
-            } else {
-                "SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve AS c WHERE 1=1"
-            });
-            if !include_rejected { query.push(" AND c.state=0"); }
-            if let Some(value) = filters.published_since { query.push(" AND c.published_at >= ").push_bind(value); }
-            if let Some(value) = filters.published_until { query.push(" AND c.published_at <= ").push_bind(value); }
-            if let Some(value) = filters.updated_since { query.push(" AND c.updated_at >= ").push_bind(value); }
-            if let Some(value) = filters.updated_until { query.push(" AND c.updated_at <= ").push_bind(value); }
-            if let Some(value) = filters.cve_id_prefix { query.push(" AND c.cve_id LIKE ").push_bind(format!("{}%", value.trim())); }
-            if let Some(value) = text {
-                query.push(" AND c.cve_id IN (SELECT cve_id FROM cve_summary_fts WHERE cve_summary_fts MATCH ").push_bind(value).push(")");
-            }
-            if let Some(value) = cwe_ids {
-                query.push(" AND EXISTS (SELECT 1 FROM cve_cwe WHERE cve_cwe.cve_db_id=c.id AND cve_cwe.cwe_id IN (SELECT value FROM json_each(").push_bind(value).push(")))");
-            }
-            if let Some(value) = capec_ids {
-                query.push(" AND EXISTS (SELECT 1 FROM cve_cwe JOIN capec_cwe ON capec_cwe.cwe_id=cve_cwe.cwe_id WHERE cve_cwe.cve_db_id=c.id AND capec_cwe.capec_id IN (SELECT value FROM json_each(").push_bind(value).push(")))");
-            }
-            if kev_only {
-                query.push(" AND EXISTS (SELECT 1 FROM kev_entries WHERE kev_entries.cve_id=c.cve_id)");
-            }
-            if !filters.ssvc.is_empty() {
-                query.push(" AND EXISTS (SELECT 1 FROM ssvc_assessments AS ssvc WHERE ssvc.cve_id=c.cve_id");
-                if let Some(value) = filters.ssvc.exploitation { query.push(" AND ssvc.exploitation=").push_bind(value.as_str()); }
-                if let Some(value) = filters.ssvc.automatable { query.push(" AND ssvc.automatable=").push_bind(value.as_str()); }
-                if let Some(value) = filters.ssvc.technical_impact { query.push(" AND ssvc.technical_impact=").push_bind(value.as_str()); }
-                query.push(")");
-            }
-            let has_affected = filters.vendor_like.is_some() || filters.product_like.is_some() || filters.vendor_exact.is_some() || filters.product_exact.is_some();
-            if has_affected {
-                // Without a selective text/ID source, collect matching affected
-                // IDs once instead of probing the child table for every CVE.
-                query.push(if affected_candidates {
-                    " AND c.id IN (SELECT affected.cve_db_id FROM cve_affected AS affected WHERE 1=1"
-                } else {
-                    " AND EXISTS (SELECT 1 FROM cve_affected AS affected WHERE affected.cve_db_id=c.id"
-                });
-                if let Some(value) = filters.vendor_like { query.push(" AND affected.vendor LIKE ").push_bind(value); }
-                if let Some(value) = filters.product_like { query.push(" AND affected.product LIKE ").push_bind(value); }
-                if let Some(value) = filters.vendor_exact { query.push(" AND affected.vendor=").push_bind(value); }
-                if let Some(value) = filters.product_exact { query.push(" AND affected.product=").push_bind(value); }
-                query.push(")");
-            }
-            let has_cvss = filters.cvss.min_score.is_some() || filters.cvss.max_score.is_some() || filters.cvss.severity.is_some() || filters.cvss.version.is_some();
-            if has_cvss {
-                query.push(" AND EXISTS (SELECT 1 FROM cve_cvss AS cvss WHERE cvss.cve_db_id=c.id");
-                if let Some(value) = filters.cvss.min_score { query.push(" AND cvss.base_score >= ").push_bind(value); }
-                if let Some(value) = filters.cvss.max_score { query.push(" AND cvss.base_score <= ").push_bind(value); }
-                if let Some(value) = filters.cvss.severity { query.push(" AND lower(cvss.base_severity)=lower(").push_bind(value).push(")"); }
-                if let Some(value) = filters.cvss.version { query.push(" AND cvss.version=").push_bind(value); }
-                query.push(")");
-            }
-            match filters.sort_order {
-                CveSummarySortOrder::PublishedAsc if use_published_index => query.push(" ORDER BY c.published_at ASC, c.cve_id ASC"),
-                CveSummarySortOrder::PublishedDesc if use_published_index => query.push(" ORDER BY c.published_at DESC, c.cve_id DESC"),
-                CveSummarySortOrder::UpdatedAsc if use_updated_index => query.push(" ORDER BY c.updated_at ASC, c.cve_id ASC"),
-                CveSummarySortOrder::UpdatedDesc if use_updated_index => query.push(" ORDER BY c.updated_at DESC, c.cve_id DESC"),
-                CveSummarySortOrder::PublishedAsc => query.push(" ORDER BY c.published_at ASC, ").push(CVE_ID_ASC_KEYS),
-                CveSummarySortOrder::PublishedDesc => query.push(" ORDER BY c.published_at DESC, ").push(CVE_ID_DESC_KEYS),
-                CveSummarySortOrder::UpdatedAsc => query.push(" ORDER BY c.updated_at ASC, ").push(CVE_ID_ASC_KEYS),
-                CveSummarySortOrder::UpdatedDesc => query.push(" ORDER BY c.updated_at DESC, ").push(CVE_ID_DESC_KEYS),
-                CveSummarySortOrder::CveIdAsc => query.push(" ORDER BY ").push(CVE_ID_ASC_KEYS),
-                CveSummarySortOrder::CveIdDesc => query.push(" ORDER BY ").push(CVE_ID_DESC_KEYS),
-                // Relation rank is only meaningful for identifier-graph searches. Keep the
-                // normal CVE list deterministic when no graph ranking is available.
-                CveSummarySortOrder::RelationRankAsc if use_published_index => query.push(" ORDER BY c.published_at ASC, c.cve_id ASC"),
-                CveSummarySortOrder::RelationRankDesc if use_published_index => query.push(" ORDER BY c.published_at DESC, c.cve_id DESC"),
-                CveSummarySortOrder::RelationRankAsc => query.push(" ORDER BY c.published_at ASC, ").push(CVE_ID_ASC_KEYS),
-                CveSummarySortOrder::RelationRankDesc => query.push(" ORDER BY c.published_at DESC, ").push(CVE_ID_DESC_KEYS),
-                CveSummarySortOrder::ScoreAsc => query.push(" ORDER BY (SELECT MAX(base_score) FROM cve_cvss WHERE cve_db_id=c.id) IS NULL ASC, (SELECT MAX(base_score) FROM cve_cvss WHERE cve_db_id=c.id) ASC, ").push(CVE_ID_ASC_KEYS),
-                CveSummarySortOrder::ScoreDesc => query.push(" ORDER BY (SELECT MAX(base_score) FROM cve_cvss WHERE cve_db_id=c.id) IS NULL ASC, (SELECT MAX(base_score) FROM cve_cvss WHERE cve_db_id=c.id) DESC, ").push(CVE_ID_DESC_KEYS),
-            };
-            query.push(" LIMIT ").push_bind(limit.max(1)).push(" OFFSET ").push_bind(offset.max(0));
-            query.build_query_as().fetch_all(connection).await
-        })).await
+        let mut filters = PreparedCveFilters::new(filters, include_rejected, kev_only)?;
+        self.writer
+            .with_connection(|connection| {
+                Box::pin(async move {
+                    filters.find_candidates(connection).await?;
+                    cve_page_query(&filters, limit.max(1), offset.max(0))
+                        .build_query_as()
+                        .fetch_all(connection)
+                        .await
+                })
+            })
+            .await
     }
 
     pub(crate) async fn count_cves_advanced_with_kev(
@@ -486,124 +475,18 @@ impl SqlxDatabase {
         include_rejected: bool,
         kev_only: bool,
     ) -> Result<u64, sqlx::Error> {
-        let cwe_ids = filters
-            .cwe_ids
-            .iter()
-            .filter_map(|value| prefixed_numeric_id(value, "CWE"))
-            .collect::<Vec<_>>();
-        let cwe_ids = (!filters.cwe_ids.is_empty())
-            .then(|| serde_json::to_string(&cwe_ids))
-            .transpose()
-            .map_err(|error| sqlx::Error::Protocol(format!("failed to encode CWE IDs: {error}")))?;
-        let capec_ids = filters
-            .capec_ids
-            .iter()
-            .filter_map(|value| prefixed_numeric_id(value, "CAPEC"))
-            .collect::<Vec<_>>();
-        let capec_ids = (!filters.capec_ids.is_empty())
-            .then(|| serde_json::to_string(&capec_ids))
-            .transpose()
-            .map_err(|error| {
-                sqlx::Error::Protocol(format!("failed to encode CAPEC IDs: {error}"))
-            })?;
-        let text = filters.text.as_deref().and_then(fts_query);
-        let affected_candidates = text.is_none() && filters.cve_id_prefix.is_none() && !kev_only;
+        let mut filters = PreparedCveFilters::new(filters, include_rejected, kev_only)?;
         self.writer
             .with_connection(|connection| {
                 Box::pin(async move {
-                    let mut query =
-                        QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM cve AS c WHERE 1=1");
-                    if !include_rejected {
-                        query.push(" AND c.state=0");
-                    }
-                    if let Some(value) = filters.published_since {
-                        query.push(" AND c.published_at >= ").push_bind(value);
-                    }
-                    if let Some(value) = filters.published_until {
-                        query.push(" AND c.published_at <= ").push_bind(value);
-                    }
-                    if let Some(value) = filters.updated_since {
-                        query.push(" AND c.updated_at >= ").push_bind(value);
-                    }
-                    if let Some(value) = filters.updated_until {
-                        query.push(" AND c.updated_at <= ").push_bind(value);
-                    }
-                    if let Some(value) = filters.cve_id_prefix {
-                        query
-                            .push(" AND c.cve_id LIKE ")
-                            .push_bind(format!("{}%", value.trim()));
-                    }
-                    if let Some(value) = text {
-                        query.push(" AND c.cve_id IN (SELECT cve_id FROM cve_summary_fts WHERE cve_summary_fts MATCH ").push_bind(value).push(")");
-                    }
-                    if let Some(value) = cwe_ids {
-                        query.push(" AND EXISTS (SELECT 1 FROM cve_cwe WHERE cve_cwe.cve_db_id=c.id AND cve_cwe.cwe_id IN (SELECT value FROM json_each(").push_bind(value).push(")))");
-                    }
-                    if let Some(value) = capec_ids {
-                        query.push(" AND EXISTS (SELECT 1 FROM cve_cwe JOIN capec_cwe ON capec_cwe.cwe_id=cve_cwe.cwe_id WHERE cve_cwe.cve_db_id=c.id AND capec_cwe.capec_id IN (SELECT value FROM json_each(").push_bind(value).push(")))");
-                    }
-                    if kev_only {
-                        query.push(" AND EXISTS (SELECT 1 FROM kev_entries WHERE kev_entries.cve_id=c.cve_id)");
-                    }
-                    if !filters.ssvc.is_empty() {
-                        query.push(" AND EXISTS (SELECT 1 FROM ssvc_assessments AS ssvc WHERE ssvc.cve_id=c.cve_id");
-                        if let Some(value) = filters.ssvc.exploitation {
-                            query.push(" AND ssvc.exploitation=").push_bind(value.as_str());
-                        }
-                        if let Some(value) = filters.ssvc.automatable {
-                            query.push(" AND ssvc.automatable=").push_bind(value.as_str());
-                        }
-                        if let Some(value) = filters.ssvc.technical_impact {
-                            query.push(" AND ssvc.technical_impact=").push_bind(value.as_str());
-                        }
-                        query.push(")");
-                    }
-                    let has_affected = filters.vendor_like.is_some()
-                        || filters.product_like.is_some()
-                        || filters.vendor_exact.is_some()
-                        || filters.product_exact.is_some();
-                    if has_affected {
-                        query.push(if affected_candidates {
-                            " AND c.id IN (SELECT affected.cve_db_id FROM cve_affected AS affected WHERE 1=1"
-                        } else {
-                            " AND EXISTS (SELECT 1 FROM cve_affected AS affected WHERE affected.cve_db_id=c.id"
-                        });
-                        if let Some(value) = filters.vendor_like {
-                            query.push(" AND affected.vendor LIKE ").push_bind(value);
-                        }
-                        if let Some(value) = filters.product_like {
-                            query.push(" AND affected.product LIKE ").push_bind(value);
-                        }
-                        if let Some(value) = filters.vendor_exact {
-                            query.push(" AND affected.vendor=").push_bind(value);
-                        }
-                        if let Some(value) = filters.product_exact {
-                            query.push(" AND affected.product=").push_bind(value);
-                        }
-                        query.push(")");
-                    }
-                    let has_cvss = filters.cvss.min_score.is_some()
-                        || filters.cvss.max_score.is_some()
-                        || filters.cvss.severity.is_some()
-                        || filters.cvss.version.is_some();
-                    if has_cvss {
-                        query.push(" AND EXISTS (SELECT 1 FROM cve_cvss AS cvss WHERE cvss.cve_db_id=c.id");
-                        if let Some(value) = filters.cvss.min_score {
-                            query.push(" AND cvss.base_score >= ").push_bind(value);
-                        }
-                        if let Some(value) = filters.cvss.max_score {
-                            query.push(" AND cvss.base_score <= ").push_bind(value);
-                        }
-                        if let Some(value) = filters.cvss.severity {
-                            query.push(" AND lower(cvss.base_severity)=lower(").push_bind(value).push(")");
-                        }
-                        if let Some(value) = filters.cvss.version {
-                            query.push(" AND cvss.version=").push_bind(value);
-                        }
-                        query.push(")");
-                    }
-                    let row = query.build().fetch_one(connection).await?;
-                    let count = row.try_get::<i64, _>(0)?;
+                    filters.find_candidates(connection).await?;
+                    // Optional: databases built before this index existed remain valid.
+                    let has_rejected_index =
+                        has_index(&mut *connection, "idx_cve_rejected").await?;
+                    let count: i64 = cve_count_query(&filters, has_rejected_index)
+                        .build_query_scalar()
+                        .fetch_one(connection)
+                        .await?;
                     Ok(count.max(0) as u64)
                 })
             })
@@ -648,42 +531,13 @@ impl SqlxDatabase {
         })).await
     }
 
-    /// Loads full normalized detail in batches per CVE, preserving source ordering in each detail.
+    /// Loads the full normalized detail of one CVE.
     pub async fn cve_detail(&self, cve_id: &str) -> Result<Option<SqlxCveDetail>, sqlx::Error> {
-        let cve_id = cve_id.to_owned();
-        self.writer.with_connection(|connection| Box::pin(async move {
-            let Some(id): Option<i64> = sqlx::query_scalar("SELECT id FROM cve WHERE cve_id=?").bind(&cve_id).fetch_optional(&mut *connection).await? else { return Ok(None); };
-            let cvss = sqlx::query_as("SELECT version, base_score, base_severity, vector_string, source FROM cve_cvss WHERE cve_db_id=? ORDER BY id").bind(id).fetch_all(&mut *connection).await?;
-            let cwes = sqlx::query_as("SELECT cwe.id, cwe.description FROM cve_cwe JOIN cwe ON cwe.id=cve_cwe.cwe_id WHERE cve_cwe.cve_db_id=? ORDER BY cwe.id").bind(id).fetch_all(&mut *connection).await?;
-            let raw_json: String = sqlx::query_scalar("SELECT raw_json FROM cve WHERE id=?").bind(id).fetch_one(&mut *connection).await?;
-            let affected_descriptions = cve_affected_descriptions(&raw_json);
-            let affected_rows: Vec<AffectedRow> = sqlx::query_as("SELECT id, vendor, product, package_name, raw_json FROM cve_affected WHERE cve_db_id=? ORDER BY id").bind(id).fetch_all(&mut *connection).await?;
-            let mut affected = Vec::with_capacity(affected_rows.len());
-            for (affected_index, (_affected_id, vendor, product, package_name, raw_json)) in affected_rows.into_iter().enumerate() {
-                let versions = cve_stored_versions(&raw_json)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|version| SqlxAffectedVersion {
-                        version: version.version,
-                        status: version.status,
-                        version_type: version.version_type,
-                        less_than: version.less_than,
-                        less_than_or_equal: version.less_than_or_equal,
-                    })
-                    .collect();
-                let description = affected_descriptions.get(affected_index).cloned().flatten();
-                affected.push(SqlxAffected { vendor, product, package_name, description, versions });
-            }
-            let references = serde_json::from_str::<Value>(&raw_json)
-                .map(|value| cve_references(value.pointer("/containers/cna"), value.pointer("/containers/adp")))
-                .unwrap_or_default();
-            let epss = sqlx::query_as("SELECT epss, percentile, score_date, model_version FROM epss_current WHERE cve_id=?").bind(&cve_id).fetch_optional(&mut *connection).await?;
-            let kev = sqlx::query_as("SELECT vendor_project, product, vulnerability_name, COALESCE(date_added, '') AS date_added, due_date FROM kev_entries WHERE cve_id=?").bind(&cve_id).fetch_optional(&mut *connection).await?;
-            let ssvc_rows: Vec<super::ssvc::SsvcRow> = sqlx::query_as("SELECT cve_id, provider, role, version, assessed_at, exploitation, automatable, technical_impact, fetched_at FROM ssvc_assessments WHERE cve_id=? ORDER BY provider, role").bind(&cve_id).fetch_all(&mut *connection).await?;
-            let ssvc = ssvc_rows.into_iter().map(super::ssvc::ssvc_info).collect::<Result<Vec<_>, _>>()?;
-            let osv_advisories = sqlx::query_as("SELECT advisory.osv_id, advisory.published_at, COALESCE(advisory.modified_at, '') AS modified_at, advisory.summary, advisory.details, advisory.withdrawn_at, (SELECT group_concat(COALESCE(package.ecosystem, '') || ':' || COALESCE(package.package_name, ''), ', ') FROM osv_affected_packages AS package WHERE package.osv_id=advisory.osv_id) AS package_summary FROM osv_aliases AS alias JOIN osv_advisories AS advisory ON advisory.osv_id=alias.osv_id WHERE alias.alias_id=? ORDER BY advisory.modified_at DESC, advisory.osv_id").bind(&cve_id).fetch_all(&mut *connection).await?;
-            Ok(Some(SqlxCveDetail { cvss, cwes, affected, references, epss, kev, ssvc, osv_advisories }))
-        })).await
+        Ok(self
+            .cve_details(&[cve_id.to_owned()])
+            .await?
+            .pop()
+            .flatten())
     }
 
     pub async fn cve_summary_with_detail(
@@ -798,11 +652,11 @@ impl SqlxDatabase {
                 }
             }
             let osv_rows: Vec<BatchedOsvRow> = sqlx::query_as(
-                "SELECT alias.alias_id, advisory.osv_id, advisory.published_at, COALESCE(advisory.modified_at, ''), advisory.summary, advisory.details, advisory.withdrawn_at FROM osv_aliases alias JOIN osv_advisories advisory ON advisory.osv_id=alias.osv_id WHERE alias.alias_id IN (SELECT value FROM json_each(?)) ORDER BY advisory.modified_at DESC, advisory.osv_id",
+                sqlx::AssertSqlSafe(format!("SELECT alias.alias_id, {OSV_SUMMARY_COLUMNS} FROM osv_aliases alias JOIN osv_advisories advisory ON advisory.osv_id=alias.osv_id WHERE alias.alias_id IN (SELECT value FROM json_each(?)) ORDER BY advisory.modified_at DESC, advisory.osv_id")),
             ).bind(&requested_json).fetch_all(&mut *connection).await?;
-            for (cve_id, osv_id, published_at, modified_at, summary, osv_details, withdrawn_at) in osv_rows {
+            for (cve_id, osv_id, published_at, modified_at, summary, osv_details, withdrawn_at, package_summary) in osv_rows {
                 if let Some(id) = ids_by_cve.get(&cve_id) {
-                    details.get_mut(id).expect("known parent").osv_advisories.push(SqlxOsvSummary { osv_id, published_at, modified_at, summary, details: osv_details, withdrawn_at, package_summary: None });
+                    details.get_mut(id).expect("known parent").osv_advisories.push(SqlxOsvSummary { osv_id, published_at, modified_at, summary, details: osv_details, withdrawn_at, package_summary });
                 }
             }
             Ok(requested.into_iter().map(|cve_id| {
@@ -869,11 +723,22 @@ impl SqlxDatabase {
     }
 
     /// Returns the cursor from the last successfully committed OSV synchronization.
+    ///
+    /// The cursor only advances on success, so it stays valid while a later attempt is running
+    /// or has failed; the next sync resumes from it instead of downloading every snapshot.
     pub async fn osv_sync_cursor(&self) -> Result<Option<String>, sqlx::Error> {
-        self.writer.with_connection(|connection| Box::pin(async move {
-            sqlx::query_scalar("SELECT last_cursor FROM source_sync_state WHERE source='OSV' AND status='success'")
-                .fetch_optional(connection).await.map(Option::flatten)
-        })).await
+        self.writer
+            .with_connection(|connection| {
+                Box::pin(async move {
+                    sqlx::query_scalar(
+                        "SELECT last_cursor FROM source_sync_state WHERE source='OSV'",
+                    )
+                    .fetch_optional(connection)
+                    .await
+                    .map(Option::flatten)
+                })
+            })
+            .await
     }
 
     pub async fn metadata_value(&self, key: &str) -> Result<Option<String>, sqlx::Error> {
@@ -890,9 +755,7 @@ impl SqlxDatabase {
             .await
     }
 
-    /// Resolves alias-equivalent identifiers transitively.
-    ///
-    /// Upstream and related edges do not establish vulnerability identity.
+    /// Stores an application metadata value, replacing any previous one.
     pub async fn set_metadata_value(&self, key: &str, value: &str) -> Result<(), sqlx::Error> {
         let key = key.to_owned();
         let value = value.to_owned();
@@ -997,7 +860,7 @@ impl SqlxDatabase {
         })).await
     }
 
-    /// Searches OSV advisories through the stable external-content FTS index.
+    /// Imports one CVE record.
     pub async fn import_cve_raw_json(&self, raw_json: String) -> Result<(), sqlx::Error> {
         self.import_cve_raw_jsons(vec![raw_json]).await.map(|_| ())
     }
@@ -1005,8 +868,10 @@ impl SqlxDatabase {
     /// Imports a CVE batch in one writer transaction. Parsing and ZIP decoding happen before this
     /// call, while every normalized write remains owned by the single physical SQLite connection.
     pub async fn import_cve_raw_jsons(&self, records: Vec<String>) -> Result<usize, sqlx::Error> {
-        self.import_cve_raw_jsons_with_search(records, true, false)
-            .await
+        Ok(self
+            .import_cve_raw_jsons_with_search(records, true, false)
+            .await?
+            .len())
     }
 
     /// Imports a batch while deferring global search-index maintenance to the caller.
@@ -1014,8 +879,10 @@ impl SqlxDatabase {
         &self,
         records: Vec<String>,
     ) -> Result<usize, sqlx::Error> {
-        self.import_cve_raw_jsons_with_search(records, false, false)
-            .await
+        Ok(self
+            .import_cve_raw_jsons_with_search(records, false, false)
+            .await?
+            .len())
     }
 
     /// As above, but returns the parent identifiers whose search rows must be refreshed.
@@ -1023,24 +890,10 @@ impl SqlxDatabase {
         &self,
         records: Vec<String>,
     ) -> Result<(usize, Vec<String>), sqlx::Error> {
-        let cve_ids = records
-            .iter()
-            .map(|raw_json| {
-                let value: Value = serde_json::from_str(raw_json)
-                    .map_err(|error| sqlx::Error::Protocol(format!("invalid CVE JSON: {error}")))?;
-                value
-                    .pointer("/cveMetadata/cveId")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .ok_or_else(|| {
-                        sqlx::Error::Protocol("CVE record is missing cveMetadata.cveId".to_owned())
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let imported = self
+        let cve_ids = self
             .import_cve_raw_jsons_with_search(records, false, false)
             .await?;
-        Ok((imported, cve_ids))
+        Ok((cve_ids.len(), cve_ids))
     }
 
     /// Imports a full-replacement batch into an empty database without conflict checks or stale
@@ -1049,17 +902,19 @@ impl SqlxDatabase {
         &self,
         records: Vec<String>,
     ) -> Result<usize, sqlx::Error> {
-        self.import_cve_raw_jsons_with_search(records, false, true)
-            .await
+        Ok(self
+            .import_cve_raw_jsons_with_search(records, false, true)
+            .await?
+            .len())
     }
 
+    /// Writes a batch and returns the CVE identifier of every record in input order.
     async fn import_cve_raw_jsons_with_search(
         &self,
         records: Vec<String>,
         update_search: bool,
         bulk_init: bool,
-    ) -> Result<usize, sqlx::Error> {
-        let count = records.len();
+    ) -> Result<Vec<String>, sqlx::Error> {
         self.writer
             .with_connection(|connection| {
                 Box::pin(async move {
@@ -1071,30 +926,20 @@ impl SqlxDatabase {
                     sqlx::query("INSERT OR IGNORE INTO db_sources (source, display_name, source_type, default_filename, raw_format) VALUES ('CVE', 'CVE List V5', 'vulnerability_db', 'all_CVEs_at_midnight.zip', 'json')")
                         .execute(&mut *transaction)
                         .await?;
-                    let mut records = records.into_iter();
-                    loop {
-                        let batch = records
-                            .by_ref()
-                            .take(CVE_NORMALIZE_BATCH_SIZE)
-                            .collect::<Vec<_>>();
-                        if batch.is_empty() {
-                            break;
-                        }
-                        // Bound materialized JSON DOMs independently of the caller's ZIP chunk.
-                        // This mirrors the old 2k database batches while retaining one outer
-                        // transaction, so larger chunks improve I/O without multiplying memory.
-                        let records = batch
-                            .into_par_iter()
-                            .map(|raw_json| {
-                                let mut bytes = raw_json.as_bytes().to_vec();
-                                let value = simd_json::from_slice(&mut bytes)
-                                    .map_err(|error| format!("invalid CVE JSON: {error}"))?;
-                                let parent = Self::cve_parent_input(raw_json, &value)
-                                    .map_err(|error| error.to_string())?;
-                                Ok((parent, value))
-                            })
-                            .collect::<Result<Vec<_>, String>>()
+                    let mut imported_ids = Vec::with_capacity(records.len());
+                    let mut remaining = records.into_iter();
+                    // Parse one batch ahead so CPU work overlaps the single SQLite writer. Small
+                    // batches bound the parsed rows held in memory independently of the caller's
+                    // ZIP chunk, which still commits as one transaction.
+                    let mut parsing = Self::spawn_cve_batch_parser(&mut remaining);
+                    while let Some(task) = parsing {
+                        let records = task
+                            .await
+                            .map_err(|error| {
+                                sqlx::Error::Protocol(format!("CVE parser task panicked: {error}"))
+                            })?
                             .map_err(sqlx::Error::Protocol)?;
+                        parsing = Self::spawn_cve_batch_parser(&mut remaining);
                         Self::write_cve_identifiers(&mut transaction, &records, bulk_init).await?;
                         let cve_ids =
                             Self::write_cve_parents(&mut transaction, &records, bulk_init).await?;
@@ -1103,23 +948,25 @@ impl SqlxDatabase {
                         }
                         Self::insert_cve_children(&mut transaction, &records, &cve_ids).await?;
                         replace_ssvc_for_cves(&mut transaction, &records, bulk_init).await?;
+                        imported_ids
+                            .extend(records.into_iter().map(|record| record.parent.cve_id));
                     }
                     if update_search {
                         rebuild_cve_search(&mut transaction).await?;
                     }
                     schema::restore_cve_search_sync(&mut transaction).await?;
-                    transaction.commit().await
+                    transaction.commit().await?;
+                    Ok(imported_ids)
                 })
             })
-            .await?;
-        Ok(count)
+            .await
     }
 
     /// Populates CVE identifier master nodes in bulk. Edges are rebuilt from their normalized
     /// sources after the import, so this needs no row-at-a-time graph maintenance.
     async fn write_cve_identifiers(
         transaction: &mut sqlx::SqliteConnection,
-        records: &[(CveParentInput, Value)],
+        records: &[CveBatchInput],
         insert_only: bool,
     ) -> Result<(), sqlx::Error> {
         let now = chrono::Utc::now().to_rfc3339();
@@ -1128,7 +975,7 @@ impl SqlxDatabase {
             let mut builder = QueryBuilder::<Sqlite>::new(
                 "INSERT INTO vulnerability_identifiers (identifier, identifier_type, source, first_seen_at, last_seen_at) ",
             );
-            builder.push_values(chunk, |mut row, (parent, _)| {
+            builder.push_values(chunk, |mut row, CveBatchInput { parent, .. }| {
                 row.push_bind(&parent.cve_id)
                     .push_bind("cve")
                     .push_bind("CVE")
@@ -1147,7 +994,7 @@ impl SqlxDatabase {
     /// Cascades from `cve_affected` also remove affected-version descendants.
     async fn delete_existing_cve_children(
         transaction: &mut sqlx::SqliteConnection,
-        records: &[(CveParentInput, Value)],
+        records: &[CveBatchInput],
     ) -> Result<(), sqlx::Error> {
         for chunk in records.chunks(900) {
             for table in ["cve_affected", "cve_cvss", "cve_cwe"] {
@@ -1155,7 +1002,7 @@ impl SqlxDatabase {
                     "DELETE FROM {table} WHERE cve_db_id IN (SELECT id FROM cve WHERE cve_id IN ("
                 ));
                 let mut separated = query.separated(", ");
-                for (parent, _) in chunk {
+                for CveBatchInput { parent, .. } in chunk {
                     separated.push_bind(&parent.cve_id);
                 }
                 query.push("))");
@@ -1256,14 +1103,14 @@ impl SqlxDatabase {
 
     async fn write_cve_parents(
         transaction: &mut sqlx::SqliteConnection,
-        records: &[(CveParentInput, Value)],
+        records: &[CveBatchInput],
         insert_only: bool,
     ) -> Result<ahash::AHashMap<String, i64>, sqlx::Error> {
         for chunk in records.chunks(2_000) {
             let mut builder = QueryBuilder::<Sqlite>::new(
                 "INSERT INTO cve (cve_id, state, published_at, updated_at, serial, title, description_en, reference_text, raw_json) ",
             );
-            builder.push_values(chunk, |mut row, (parent, _)| {
+            builder.push_values(chunk, |mut row, CveBatchInput { parent, .. }| {
                 row.push_bind(&parent.cve_id)
                     .push_bind(parent.state)
                     .push_bind(&parent.published_at)
@@ -1284,7 +1131,7 @@ impl SqlxDatabase {
             let mut query =
                 QueryBuilder::<Sqlite>::new("SELECT cve_id, id FROM cve WHERE cve_id IN (");
             let mut separated = query.separated(", ");
-            for (parent, _) in chunk {
+            for CveBatchInput { parent, .. } in chunk {
                 separated.push_bind(&parent.cve_id);
             }
             query.push(")");
@@ -1295,164 +1142,195 @@ impl SqlxDatabase {
         Ok(ids)
     }
 
+    /// Starts parsing the next batch off the async workers, or returns `None` at the end of input.
+    fn spawn_cve_batch_parser(
+        remaining: &mut std::vec::IntoIter<String>,
+    ) -> Option<tokio::task::JoinHandle<Result<Vec<CveBatchInput>, String>>> {
+        let batch = remaining
+            .by_ref()
+            .take(CVE_NORMALIZE_BATCH_SIZE)
+            .collect::<Vec<_>>();
+        (!batch.is_empty()).then(|| {
+            tokio::task::spawn_blocking(move || {
+                batch.into_par_iter().map(Self::cve_batch_input).collect()
+            })
+        })
+    }
+
+    /// Parses one record and extracts every row it writes.
+    fn cve_batch_input(raw_json: String) -> Result<CveBatchInput, String> {
+        let mut bytes = raw_json.as_bytes().to_vec();
+        let value: Value = simd_json::from_slice(&mut bytes)
+            .map_err(|error| format!("invalid CVE JSON: {error}"))?;
+        drop(bytes);
+        let parent = Self::cve_parent_input(raw_json, &value).map_err(|error| error.to_string())?;
+        let ssvc = assessments_from_cve(&value)?;
+        let mut cvss = Vec::new();
+        let mut cwes = Vec::new();
+        let mut affected = Vec::new();
+        let cna = value.pointer("/containers/cna");
+        if let Some(metrics) = cna
+            .and_then(|value| value.get("metrics"))
+            .and_then(Value::as_array)
+        {
+            for (source, metric) in metrics
+                .iter()
+                .flat_map(|metric| metric.as_object().into_iter().flat_map(|map| map.iter()))
+            {
+                let Some(metric) = metric.as_object() else {
+                    continue;
+                };
+                let Some(version) = metric.get("version").and_then(Value::as_str) else {
+                    continue;
+                };
+                cvss.push((
+                    version.to_owned(),
+                    metric.get("baseScore").and_then(Value::as_f64),
+                    metric
+                        .get("baseSeverity")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    metric
+                        .get("vectorString")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    source.to_owned(),
+                ));
+            }
+        }
+        if let Some(problem_types) = cna
+            .and_then(|value| value.get("problemTypes"))
+            .and_then(Value::as_array)
+        {
+            for description in problem_types.iter().flat_map(|problem_type| {
+                problem_type
+                    .get("descriptions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            }) {
+                let Some(cwe_id) = description
+                    .get("cweId")
+                    .and_then(Value::as_str)
+                    .and_then(|value| value.strip_prefix("CWE-"))
+                    .and_then(|value| value.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+                let description = description
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                cwes.push((cwe_id, description));
+            }
+        }
+        if let Some(items) = cna
+            .and_then(|value| value.get("affected"))
+            .and_then(Value::as_array)
+        {
+            for item in items {
+                let versions = item
+                    .get("versions")
+                    .and_then(Value::as_array)
+                    .map(|versions| {
+                        versions
+                            .iter()
+                            .map(|version| CveStoredVersion {
+                                version: version
+                                    .get("version")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
+                                status: version
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
+                                version_type: version
+                                    .get("versionType")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
+                                less_than: version
+                                    .get("lessThan")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
+                                less_than_or_equal: version
+                                    .get("lessThanOrEqual")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
+                                changes: version
+                                    .get("changes")
+                                    .and_then(Value::as_array)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|change| {
+                                        Some(CveStoredVersionChange {
+                                            at: change.get("at")?.as_str()?.to_owned(),
+                                            status: change.get("status")?.as_str()?.to_owned(),
+                                        })
+                                    })
+                                    .collect(),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let version_text = versions
+                    .iter()
+                    .filter_map(|version| version.version.as_deref())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let versions_json = serde_json::to_string(&versions)
+                    .map_err(|error| format!("failed to encode affected versions: {error}"))?;
+                affected.push((
+                    item.get("vendor")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    item.get("product")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    item.get("packageName")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    item.get("collectionURL")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    item.get("defaultStatus")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    version_text,
+                    versions_json,
+                ));
+            }
+        }
+        Ok(CveBatchInput {
+            parent,
+            cvss,
+            cwes,
+            affected,
+            ssvc,
+        })
+    }
+
     async fn insert_cve_children(
         transaction: &mut sqlx::SqliteConnection,
-        records: &[(CveParentInput, Value)],
+        records: &[CveBatchInput],
         cve_ids: &ahash::AHashMap<String, i64>,
     ) -> Result<(), sqlx::Error> {
-        let mut cvss_rows = Vec::<CvssInput>::new();
-        let mut affected_rows = Vec::<AffectedInput>::new();
-        let mut cwe_catalog = BTreeMap::<i64, Option<String>>::new();
+        let mut cvss_rows = Vec::<(i64, &CvssInput)>::new();
+        let mut affected_rows = Vec::<(i64, &AffectedInput)>::new();
+        let mut cwe_catalog = BTreeMap::<i64, Option<&str>>::new();
         let mut cwe_links = Vec::<(i64, i64)>::new();
 
-        for (parent, value) in records {
-            let cve_db_id = *cve_ids.get(&parent.cve_id).ok_or_else(|| {
-                sqlx::Error::Protocol(format!("missing staged CVE row: {}", parent.cve_id))
+        for record in records {
+            let cve_id = &record.parent.cve_id;
+            let cve_db_id = *cve_ids.get(cve_id).ok_or_else(|| {
+                sqlx::Error::Protocol(format!("missing staged CVE row: {cve_id}"))
             })?;
-            let cna = value.pointer("/containers/cna");
-            if let Some(metrics) = cna
-                .and_then(|value| value.get("metrics"))
-                .and_then(Value::as_array)
-            {
-                for (source, metric) in metrics
-                    .iter()
-                    .flat_map(|metric| metric.as_object().into_iter().flat_map(|map| map.iter()))
-                {
-                    let Some(metric) = metric.as_object() else {
-                        continue;
-                    };
-                    let Some(version) = metric.get("version").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    cvss_rows.push((
-                        cve_db_id,
-                        version.to_owned(),
-                        metric.get("baseScore").and_then(Value::as_f64),
-                        metric
-                            .get("baseSeverity")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        metric
-                            .get("vectorString")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        source.to_owned(),
-                    ));
-                }
-            }
-            if let Some(problem_types) = cna
-                .and_then(|value| value.get("problemTypes"))
-                .and_then(Value::as_array)
-            {
-                for description in problem_types.iter().flat_map(|problem_type| {
-                    problem_type
-                        .get("descriptions")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                }) {
-                    let Some(cwe_id) = description
-                        .get("cweId")
-                        .and_then(Value::as_str)
-                        .and_then(|value| value.strip_prefix("CWE-"))
-                        .and_then(|value| value.parse::<i64>().ok())
-                    else {
-                        continue;
-                    };
-                    let description = description
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    cwe_catalog
-                        .entry(cwe_id)
-                        .and_modify(|current| {
-                            if current.is_none() {
-                                *current = description.clone();
-                            }
-                        })
-                        .or_insert(description);
-                    cwe_links.push((cve_db_id, cwe_id));
-                }
-            }
-            if let Some(affected) = cna
-                .and_then(|value| value.get("affected"))
-                .and_then(Value::as_array)
-            {
-                for item in affected {
-                    let versions = item
-                        .get("versions")
-                        .and_then(Value::as_array)
-                        .map(|versions| {
-                            versions
-                                .iter()
-                                .map(|version| CveStoredVersion {
-                                    version: version
-                                        .get("version")
-                                        .and_then(Value::as_str)
-                                        .map(ToOwned::to_owned),
-                                    status: version
-                                        .get("status")
-                                        .and_then(Value::as_str)
-                                        .map(ToOwned::to_owned),
-                                    version_type: version
-                                        .get("versionType")
-                                        .and_then(Value::as_str)
-                                        .map(ToOwned::to_owned),
-                                    less_than: version
-                                        .get("lessThan")
-                                        .and_then(Value::as_str)
-                                        .map(ToOwned::to_owned),
-                                    less_than_or_equal: version
-                                        .get("lessThanOrEqual")
-                                        .and_then(Value::as_str)
-                                        .map(ToOwned::to_owned),
-                                    changes: version
-                                        .get("changes")
-                                        .and_then(Value::as_array)
-                                        .into_iter()
-                                        .flatten()
-                                        .filter_map(|change| {
-                                            Some(CveStoredVersionChange {
-                                                at: change.get("at")?.as_str()?.to_owned(),
-                                                status: change.get("status")?.as_str()?.to_owned(),
-                                            })
-                                        })
-                                        .collect(),
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    let version_text = versions
-                        .iter()
-                        .filter_map(|version| version.version.as_deref())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let versions_json = serde_json::to_string(&versions).map_err(|error| {
-                        sqlx::Error::Protocol(format!(
-                            "failed to encode affected versions: {error}"
-                        ))
-                    })?;
-                    affected_rows.push((
-                        cve_db_id,
-                        item.get("vendor")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        item.get("product")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        item.get("packageName")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        item.get("collectionURL")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        item.get("defaultStatus")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        version_text,
-                        versions_json,
-                    ));
-                }
+            cvss_rows.extend(record.cvss.iter().map(|row| (cve_db_id, row)));
+            affected_rows.extend(record.affected.iter().map(|row| (cve_db_id, row)));
+            for (cwe_id, description) in &record.cwes {
+                // The first available description of a CWE wins.
+                let current = cwe_catalog.entry(*cwe_id).or_default();
+                *current = current.or(description.as_deref());
+                cwe_links.push((cve_db_id, *cwe_id));
             }
         }
 
@@ -1469,13 +1347,13 @@ impl SqlxDatabase {
             let mut query = QueryBuilder::<Sqlite>::new(
                 "INSERT INTO cve_cvss(cve_db_id, version, base_score, base_severity, vector_string, source, raw_json) ",
             );
-            query.push_values(chunk, |mut row, value| {
-                row.push_bind(value.0)
-                    .push_bind(&value.1)
-                    .push_bind(value.2)
+            query.push_values(chunk, |mut row, (cve_db_id, value)| {
+                row.push_bind(cve_db_id)
+                    .push_bind(&value.0)
+                    .push_bind(value.1)
+                    .push_bind(&value.2)
                     .push_bind(&value.3)
                     .push_bind(&value.4)
-                    .push_bind(&value.5)
                     .push_bind("{}");
             });
             query.build().execute(&mut *transaction).await?;
@@ -1492,18 +1370,282 @@ impl SqlxDatabase {
             let mut query = QueryBuilder::<Sqlite>::new(
                 "INSERT INTO cve_affected(cve_db_id, vendor, product, package_name, collection_url, default_status, version_text, raw_json) ",
             );
-            query.push_values(chunk, |mut row, value| {
-                row.push_bind(value.0)
+            query.push_values(chunk, |mut row, (cve_db_id, value)| {
+                row.push_bind(cve_db_id)
+                    .push_bind(&value.0)
                     .push_bind(&value.1)
                     .push_bind(&value.2)
                     .push_bind(&value.3)
                     .push_bind(&value.4)
                     .push_bind(&value.5)
-                    .push_bind(&value.6)
-                    .push_bind(&value.7);
+                    .push_bind(&value.6);
             });
             query.build().execute(&mut *transaction).await?;
         }
         Ok(())
     }
+}
+
+const CVE_SUMMARY_COLUMNS: &str =
+    "SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM ";
+const BEST_CVSS_SCORE: &str = "(SELECT MAX(base_score) FROM cve_cvss WHERE cve_db_id=c.id)";
+
+/// Builds the page statement of an advanced search.
+pub(super) fn cve_page_query(
+    filters: &PreparedCveFilters,
+    limit: i64,
+    offset: i64,
+) -> QueryBuilder<Sqlite> {
+    let sort_order = filters.sort_order();
+    let driver = filters.driver();
+    let sorts_every_match = matches!(
+        sort_order,
+        CveSummarySortOrder::CveIdAsc
+            | CveSummarySortOrder::CveIdDesc
+            | CveSummarySortOrder::ScoreAsc
+            | CveSummarySortOrder::ScoreDesc
+    );
+    let state = if filters.include_rejected() {
+        ""
+    } else {
+        " AND c.state=0"
+    };
+    let mut query = QueryBuilder::<Sqlite>::new(CVE_SUMMARY_COLUMNS);
+    if sorts_every_match && driver != CveDriver::Planner {
+        // No index provides this order. Rank the matches from index entries alone, then read
+        // `cve` rows in rank order until the page is full. `LIMIT -1` keeps SQLite from dropping
+        // the subquery's ordering, and CROSS JOIN keeps the ranked side as the outer loop.
+        query
+            .push("(SELECT c.id AS id FROM cve AS c")
+            .push(driver.index_hint());
+        let mut score = BEST_CVSS_SCORE;
+        if !filters.has_range()
+            && matches!(
+                sort_order,
+                CveSummarySortOrder::ScoreAsc | CveSummarySortOrder::ScoreDesc
+            )
+        {
+            // Aggregating once is cheaper than one lookup per CVE when most CVEs are ranked.
+            query.push(" LEFT JOIN (SELECT cve_db_id, MAX(base_score) AS score FROM cve_cvss GROUP BY cve_db_id) AS best ON best.cve_db_id=c.id");
+            score = "best.score";
+        }
+        query.push(" WHERE 1=1");
+        filters.push_predicates(&mut query, false);
+        push_cve_order(&mut query, sort_order, false, score);
+        query
+            .push(" LIMIT -1) AS page CROSS JOIN cve AS c ON c.id=page.id WHERE 1=1")
+            .push(state);
+    } else {
+        query
+            .push("cve AS c")
+            .push(driver.index_hint())
+            .push(" WHERE 1=1")
+            .push(state);
+        filters.push_predicates(&mut query, true);
+        push_cve_order(
+            &mut query,
+            sort_order,
+            filters.orders_ties_by_index(),
+            BEST_CVSS_SCORE,
+        );
+    }
+    query
+        .push(" LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+    query
+}
+
+/// Groups affected rows by CVE. The unary plus keeps SQLite from walking the CVE lookup index to
+/// get this grouping, which would read every wide affected row instead of a narrow index.
+const GROUP_AFFECTED_BY_CVE: &str = " GROUP BY +affected.cve_db_id";
+
+/// Tie order for [`push_ranked_page_end`] that the update index provides.
+const NEWEST_UPDATE_FIRST: &str = "c.updated_at DESC, c.cve_id DESC";
+
+/// Starts a page query over matches ranked by a subquery that yields `id` and `rank`, lowest rank
+/// first. Append that subquery, then call [`push_ranked_page_end`].
+///
+/// `cve` rows embed the raw record, so ranking reads only the `driver` index and the subquery's
+/// tables. `LIMIT -1` keeps SQLite from dropping the subquery's ordering, and CROSS JOIN keeps the
+/// ranked side as the outer loop, which reads `cve` rows only until the page is full.
+///
+/// Pass the driver whose index holds the tie order. It is absent only while a bulk load defers index creation.
+pub(super) async fn start_ranked_page(
+    connection: &mut SqliteConnection,
+    driver: CveDriver,
+) -> Result<QueryBuilder<Sqlite>, sqlx::Error> {
+    let mut query = QueryBuilder::new(CVE_SUMMARY_COLUMNS);
+    query.push("(SELECT c.id AS id FROM cve AS c");
+    let hint = driver.index_hint();
+    if has_index(connection, hint.trim_start_matches(" INDEXED BY ")).await? {
+        query.push(hint);
+    }
+    query.push(" CROSS JOIN (");
+    Ok(query)
+}
+
+pub(super) fn push_ranked_page_end(
+    query: &mut QueryBuilder<Sqlite>,
+    tie_order: &str,
+    include_rejected: bool,
+    limit: i64,
+    offset: i64,
+) {
+    query
+        .push(") AS hit ON hit.id=c.id ORDER BY hit.rank IS NULL, hit.rank, ")
+        .push(tie_order)
+        .push(" LIMIT -1) AS page CROSS JOIN cve AS c ON c.id=page.id")
+        .push(if include_rejected {
+            ""
+        } else {
+            " WHERE c.state=0"
+        })
+        .push(" LIMIT ")
+        .push_bind(limit.max(1))
+        .push(" OFFSET ")
+        .push_bind(offset.max(0));
+}
+
+/// Appends the affected rows that pass the vendor and collection filters. `names_hint` comes from
+/// [`optional_index_hint`]; an exact vendor is better served by a seek in the vendor index.
+fn push_affected_source(
+    query: &mut QueryBuilder<Sqlite>,
+    names_hint: String,
+    vendor: Option<&str>,
+    vendor_exact: bool,
+    exclude_wordpress_collection: bool,
+) {
+    query.push(" FROM cve_affected AS affected");
+    if vendor.is_none() || !vendor_exact {
+        query.push(names_hint);
+    }
+    query.push(" WHERE 1=1");
+    if let Some(vendor) = vendor {
+        query
+            .push(if vendor_exact {
+                " AND affected.vendor="
+            } else {
+                " AND affected.vendor LIKE "
+            })
+            .push_bind(vendor.to_owned());
+    }
+    if exclude_wordpress_collection {
+        query.push(" AND COALESCE(affected.collection_url, '') NOT LIKE '%wordpress.org%'");
+    }
+}
+
+/// Ranks exact product or package names first, then names with the text at a word boundary.
+fn push_product_rank(query: &mut QueryBuilder<Sqlite>, product: Option<&str>) {
+    let Some(product) = product else {
+        query.push("0");
+        return;
+    };
+    query
+        .push("CASE WHEN affected.product=")
+        .push_bind(product.to_owned())
+        .push(" OR affected.package_name=")
+        .push_bind(product.to_owned())
+        .push(" THEN 0 WHEN ");
+    let mut separator = "";
+    for column in ["affected.product", "affected.package_name"] {
+        for pattern in [
+            format!("{product} %"),
+            format!("% {product}"),
+            format!("{product}-%"),
+            format!("%-{product}"),
+        ] {
+            query
+                .push(separator)
+                .push(column)
+                .push(" LIKE ")
+                .push_bind(pattern);
+            separator = " OR ";
+        }
+    }
+    query.push(" THEN 1 ELSE 2 END");
+}
+
+pub(super) const AFFECTED_NAMES_INDEX: &str = "idx_cve_affected_names";
+
+/// Returns an `INDEXED BY` clause for an optional covering index, or nothing when it is missing.
+///
+/// The clause is needed because SQLite estimates a scan of an analyzed table as cheaper than a
+/// scan of a covering index with several text columns. It does not know that `raw_json` makes the
+/// table rows many times wider.
+pub(super) async fn optional_index_hint(
+    connection: &mut SqliteConnection,
+    name: &str,
+) -> Result<String, sqlx::Error> {
+    Ok(if has_index(connection, name).await? {
+        format!(" INDEXED BY {name}")
+    } else {
+        String::new()
+    })
+}
+
+/// Whether an optional index exists. Databases built before it was introduced remain valid.
+async fn has_index(connection: &mut SqliteConnection, name: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)")
+        .bind(name)
+        .fetch_one(connection)
+        .await
+}
+
+/// Builds the exact-count statement of an advanced search.
+pub(super) fn cve_count_query(
+    filters: &PreparedCveFilters,
+    has_rejected_index: bool,
+) -> QueryBuilder<Sqlite> {
+    let mut query = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM cve AS c");
+    let driver = filters.driver();
+    let index_only = filters.include_rejected() || has_rejected_index;
+    if index_only {
+        query.push(driver.index_hint());
+    }
+    query.push(" WHERE 1=1");
+    if !filters.include_rejected() {
+        // Excluding the few rejected IDs avoids reading a large `cve` row per match for `state`.
+        query.push(if has_rejected_index && driver != CveDriver::Planner {
+            " AND c.id NOT IN (SELECT id FROM cve INDEXED BY idx_cve_rejected WHERE state<>0)"
+        } else {
+            " AND c.state=0"
+        });
+    }
+    filters.push_predicates(&mut query, false);
+    query
+}
+
+fn push_cve_order(
+    query: &mut QueryBuilder<Sqlite>,
+    sort_order: CveSummarySortOrder,
+    index_ties: bool,
+    score: &str,
+) {
+    let (descending, primary) = match sort_order {
+        // Relation rank is only meaningful for identifier-graph searches. Keep the normal CVE
+        // list deterministic when no graph ranking is available.
+        CveSummarySortOrder::PublishedAsc | CveSummarySortOrder::RelationRankAsc => {
+            (false, "c.published_at ASC, ".to_owned())
+        }
+        CveSummarySortOrder::PublishedDesc | CveSummarySortOrder::RelationRankDesc => {
+            (true, "c.published_at DESC, ".to_owned())
+        }
+        CveSummarySortOrder::UpdatedAsc => (false, "c.updated_at ASC, ".to_owned()),
+        CveSummarySortOrder::UpdatedDesc => (true, "c.updated_at DESC, ".to_owned()),
+        CveSummarySortOrder::CveIdAsc => (false, String::new()),
+        CveSummarySortOrder::CveIdDesc => (true, String::new()),
+        CveSummarySortOrder::ScoreAsc => (false, format!("{score} IS NULL ASC, {score} ASC, ")),
+        CveSummarySortOrder::ScoreDesc => (true, format!("{score} IS NULL ASC, {score} DESC, ")),
+    };
+    query
+        .push(" ORDER BY ")
+        .push(primary)
+        .push(match (index_ties, descending) {
+            (true, false) => "c.cve_id ASC",
+            (true, true) => "c.cve_id DESC",
+            (false, false) => CVE_ID_ASC_KEYS,
+            (false, true) => CVE_ID_DESC_KEYS,
+        });
 }

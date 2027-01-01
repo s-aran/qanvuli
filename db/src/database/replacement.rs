@@ -7,7 +7,11 @@ use std::time::Duration;
 const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["wal", "shm", "journal"];
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    PathBuf::from(format!("{}-{suffix}", path.display()))
+    // Appending to the raw path keeps sidecars reachable below non-UTF-8 directories.
+    let mut name = path.as_os_str().to_owned();
+    name.push("-");
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 fn remove_if_present(path: &Path) -> std::io::Result<()> {
@@ -26,24 +30,108 @@ fn unique_suffix() -> String {
     )
 }
 
-fn sibling_path(target: &Path, marker: &str, suffix: &str) -> Result<PathBuf, ReplacementError> {
-    let parent = target
+const CANDIDATE_MARKER: &str = "qanvuli-new";
+const BACKUP_MARKER: &str = "qanvuli-old";
+
+fn parent_directory(target: &Path) -> &Path {
+    target
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = target
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn utf8_file_name(target: &Path) -> Result<&str, ReplacementError> {
+    target
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| ReplacementError::InvalidPath {
             path: target.to_path_buf(),
             reason: "database file name is not valid UTF-8".to_owned(),
-        })?;
-    Ok(parent.join(format!("{file_name}.{marker}-{suffix}")))
+        })
+}
+
+fn sibling_path(target: &Path, marker: &str, suffix: &str) -> Result<PathBuf, ReplacementError> {
+    let file_name = utf8_file_name(target)?;
+    Ok(parent_directory(target).join(format!("{file_name}.{marker}-{suffix}")))
+}
+
+/// Main database files left beside `target` by an unfinished replacement, sorted by path.
+struct ReplacementSiblings {
+    candidates: Vec<PathBuf>,
+    backups: Vec<PathBuf>,
+}
+
+fn replacement_siblings(target: &Path) -> Result<ReplacementSiblings, ReplacementError> {
+    let parent = parent_directory(target);
+    let file_name = utf8_file_name(target)?;
+    let candidate_prefix = format!("{file_name}.{CANDIDATE_MARKER}-");
+    let backup_prefix = format!("{file_name}.{BACKUP_MARKER}-");
+    let inspect_error = |source| ReplacementError::Cleanup {
+        source,
+        path: parent.to_path_buf(),
+    };
+    let mut siblings = ReplacementSiblings {
+        candidates: Vec::new(),
+        backups: Vec::new(),
+    };
+    for entry in std::fs::read_dir(parent).map_err(inspect_error)? {
+        let entry = entry.map_err(inspect_error)?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if SQLITE_SIDECAR_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(&format!("-{suffix}")))
+        {
+            continue;
+        }
+        if name.starts_with(&candidate_prefix) {
+            siblings.candidates.push(entry.path());
+        } else if name.starts_with(&backup_prefix) {
+            siblings.backups.push(entry.path());
+        }
+    }
+    siblings.candidates.sort();
+    siblings.backups.sort();
+    Ok(siblings)
+}
+
+/// Resolves the file a SQLite connection URL opens, using the driver's own URL rules.
+///
+/// Returns `None` for in-memory databases and for URLs the driver rejects.
+pub fn sqlite_database_path(database_url: &str) -> Option<PathBuf> {
+    let rest = database_url.strip_prefix("sqlite:")?;
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let (path, parameters) = rest.split_once('?').unwrap_or((rest, ""));
+    let in_memory = path.is_empty()
+        || path == ":memory:"
+        || url::form_urlencoded::parse(parameters.as_bytes())
+            .any(|(key, value)| key == "mode" && value == "memory");
+    if in_memory {
+        return None;
+    }
+    let options = database_url.parse::<SqliteConnectOptions>().ok()?;
+    Some(options.get_filename().to_path_buf())
+}
+
+/// Builds a read-write-create connection URL that opens exactly `path`.
+///
+/// Characters with a meaning in URLs (`%`, `?`, `#`) are percent-encoded. SQLite URLs are text,
+/// so a non-UTF-8 path cannot be represented and is rejected.
+pub fn sqlite_database_url(path: &Path) -> Result<String, ReplacementError> {
+    let text = path.to_str().ok_or_else(|| ReplacementError::InvalidPath {
+        path: path.to_path_buf(),
+        reason: "database path is not valid UTF-8".to_owned(),
+    })?;
+    let encoded = text
+        .replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23");
+    Ok(format!("sqlite://{encoded}?mode=rwc"))
 }
 
 /// Creates a unique candidate path beside `target`, keeping later renames on one filesystem.
 pub fn candidate_database_path(target: &Path) -> Result<PathBuf, ReplacementError> {
-    sibling_path(target, "qanvuli-new", &unique_suffix())
+    sibling_path(target, CANDIDATE_MARKER, &unique_suffix())
 }
 
 /// Removes a SQLite main file and all sidecars owned by that file.
@@ -62,39 +150,7 @@ pub fn remove_sqlite_database_files(path: &Path) -> std::io::Result<()> {
 pub fn remove_interrupted_replacement_candidates(
     target: &Path,
 ) -> Result<Vec<PathBuf>, ReplacementError> {
-    let parent = target
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| ReplacementError::InvalidPath {
-            path: target.to_path_buf(),
-            reason: "database file name is not valid UTF-8".to_owned(),
-        })?;
-    let candidate_prefix = format!("{file_name}.qanvuli-new-");
-    let mut candidates = Vec::new();
-    let entries = std::fs::read_dir(parent).map_err(|source| ReplacementError::Cleanup {
-        source,
-        path: parent.to_path_buf(),
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| ReplacementError::Cleanup {
-            source,
-            path: parent.to_path_buf(),
-        })?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(&candidate_prefix)
-            && !SQLITE_SIDECAR_SUFFIXES
-                .iter()
-                .any(|suffix| name.ends_with(&format!("-{suffix}")))
-        {
-            candidates.push(entry.path());
-        }
-    }
-    candidates.sort();
+    let candidates = replacement_siblings(target)?.candidates;
     for candidate in &candidates {
         remove_sqlite_database_files(candidate).map_err(|source| ReplacementError::Cleanup {
             source,
@@ -225,10 +281,10 @@ pub struct DatabaseReplacement {
 
 impl DatabaseReplacement {
     pub fn new(target: PathBuf, candidate: PathBuf) -> Result<Self, ReplacementError> {
-        if target.parent() != candidate.parent() {
+        if parent_directory(&target) != parent_directory(&candidate) {
             return Err(ReplacementError::DifferentFilesystem { target, candidate });
         }
-        let backup = sibling_path(&target, "qanvuli-old", &unique_suffix())?;
+        let backup = sibling_path(&target, BACKUP_MARKER, &unique_suffix())?;
         if backup.exists() {
             return Err(ReplacementError::PathConflict { path: backup });
         }
@@ -463,46 +519,10 @@ pub enum RecoveryAction {
 pub fn recover_interrupted_replacement(
     target: &Path,
 ) -> Result<Vec<RecoveryAction>, ReplacementError> {
-    let parent = target
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| ReplacementError::InvalidPath {
-            path: target.to_path_buf(),
-            reason: "database file name is not valid UTF-8".to_owned(),
-        })?;
-    let candidate_prefix = format!("{file_name}.qanvuli-new-");
-    let backup_prefix = format!("{file_name}.qanvuli-old-");
-    let mut candidates = Vec::new();
-    let mut backups = Vec::new();
-    let entries = std::fs::read_dir(parent).map_err(|source| ReplacementError::Cleanup {
-        source,
-        path: parent.to_path_buf(),
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| ReplacementError::Cleanup {
-            source,
-            path: parent.to_path_buf(),
-        })?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if SQLITE_SIDECAR_SUFFIXES
-            .iter()
-            .any(|suffix| name.ends_with(&format!("-{suffix}")))
-        {
-            continue;
-        }
-        if name.starts_with(&candidate_prefix) {
-            candidates.push(entry.path());
-        } else if name.starts_with(&backup_prefix) {
-            backups.push(entry.path());
-        }
-    }
-    candidates.sort();
-    backups.sort();
+    let ReplacementSiblings {
+        mut candidates,
+        mut backups,
+    } = replacement_siblings(target)?;
     if candidates.len() > 1 || backups.len() > 1 || (!candidates.is_empty() && !backups.is_empty())
     {
         let mut paths = backups;
@@ -538,6 +558,52 @@ pub fn recover_interrupted_replacement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_urls_resolve_to_the_file_the_driver_opens() {
+        for (url, expected) in [
+            ("sqlite:db.sqlite", Some("db.sqlite")),
+            ("sqlite://db.sqlite?mode=rwc", Some("db.sqlite")),
+            ("sqlite:///srv/db.sqlite", Some("/srv/db.sqlite")),
+            (
+                "sqlite:///srv/a%20b.sqlite?mode=rwc",
+                Some("/srv/a b.sqlite"),
+            ),
+            ("sqlite::memory:", None),
+            ("sqlite://:memory:", None),
+            ("sqlite://shared?mode=memory&cache=shared", None),
+            ("postgres://localhost/db", None),
+        ] {
+            assert_eq!(
+                sqlite_database_path(url),
+                expected.map(PathBuf::from),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn database_urls_round_trip_reserved_characters() {
+        let directory = directory("reserved 100%25 #1?");
+        let path = directory.join("db %41.sqlite");
+        let url = sqlite_database_url(&path).unwrap();
+        assert_eq!(sqlite_database_path(&url).as_deref(), Some(path.as_path()));
+        SqliteConnection::connect(&url)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        assert!(path.is_file());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn relative_targets_accept_their_generated_candidate() {
+        let target = PathBuf::from("db.sqlite");
+        let candidate = candidate_database_path(&target).unwrap();
+        assert!(DatabaseReplacement::new(target, candidate).is_ok());
+    }
 
     fn directory(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(

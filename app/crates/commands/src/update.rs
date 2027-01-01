@@ -1,10 +1,14 @@
 use super::common::{
-    CveArchiveOwnership, IngestProgress, IngestProgressCallback, OsvImportSelection,
-    apply_delta_updates, apply_delta_updates_with_progress, cleanup_processed_cve_archive,
-    connect_database, import_cve_zip, import_cve_zip_with_progress, sync_capec_catalog,
-    sync_cwe_catalog, sync_osv_with_refresh, sync_risk_feeds,
+    IngestProgress, IngestProgressCallback, OsvImportSelection, apply_delta_updates_with_progress,
+    cleanup_applied_delta_archives, close_database, import_cve_zip, import_cve_zip_with_progress,
+    open_database, sync_capec_catalog, sync_cwe_catalog, sync_osv_with_timeouts, sync_risk_feeds,
 };
-use std::path::PathBuf;
+use qanvuli_core::database::SqlxDatabase;
+use std::{
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// CLI arguments for `qanvuli update`.
 #[derive(Debug, Default, clap::Args)]
@@ -24,6 +28,12 @@ pub struct Args {
     /// Redownload selected OSV snapshots and upsert every record. Absent records are not deleted.
     #[arg(long)]
     osv_refresh_all: bool,
+    /// Time limit in seconds for all OSV downloads (default: 14400).
+    #[arg(long, value_name = "SECONDS")]
+    osv_download_timeout_secs: Option<NonZeroU32>,
+    /// Time limit in seconds for OSV database import and validation (default: 14400).
+    #[arg(long, value_name = "SECONDS")]
+    osv_sync_timeout_secs: Option<NonZeroU32>,
 }
 
 impl Args {
@@ -73,11 +83,10 @@ pub async fn run_update(
     run(
         db_url,
         Args {
-            no_progress: false,
             zip,
             max_chunks,
             keep,
-            osv_refresh_all: false,
+            ..Args::default()
         },
     )
     .await
@@ -88,87 +97,98 @@ async fn run_with_progress(
     args: Args,
     progress: Option<IngestProgressCallback>,
 ) -> Result<(), String> {
-    if let Some(zip) = args.zip {
-        emit_update_progress(
-            &progress,
-            &zip.display().to_string(),
-            "applying local CVE delta",
-        );
-        eprintln!("update: applying local CVE delta {}", zip.display());
-        let db = connect_database(db_url).await?;
-        db.check_required_schema()
-            .await
-            .map_err(|error| format!("database rebuild required or check failed: {error}"))?;
-        let imported = if let Some(progress) = progress.clone() {
-            import_cve_zip_with_progress(db.clone(), "update", &zip, args.max_chunks, progress)
-                .await?
-        } else {
-            import_cve_zip(db.clone(), "update", &zip, args.max_chunks).await?
-        };
-        db.mark_cve_asset_applied(
-            zip.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("local-cve.zip"),
-            "local",
-        )
+    let db = open_database(db_url).await?;
+    let result = match args.zip.clone() {
+        Some(zip) => update_from_local_zip(&db, &zip, args.max_chunks, &progress).await,
+        None => update_from_remote_sources(&db, &args, &progress).await,
+    };
+    let close_result = close_database(db).await;
+    result.and(close_result)
+}
+
+/// Applies one user-owned archive without contacting any remote source.
+async fn update_from_local_zip(
+    db: &SqlxDatabase,
+    zip: &Path,
+    max_chunks: Option<usize>,
+    progress: &Option<IngestProgressCallback>,
+) -> Result<(), String> {
+    emit_update_progress(
+        progress,
+        &zip.display().to_string(),
+        "applying local CVE delta",
+    );
+    eprintln!("update: applying local CVE delta {}", zip.display());
+    let imported = match progress.clone() {
+        Some(progress) => {
+            import_cve_zip_with_progress(db.clone(), "update", zip, max_chunks, progress).await?
+        }
+        None => import_cve_zip(db.clone(), "update", zip, max_chunks).await?,
+    };
+    db.mark_cve_asset_applied(
+        zip.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("local-cve.zip"),
+        "local",
+    )
+    .await
+    .map_err(|error| format!("failed to record local delta asset: {error}"))?;
+    super::common::ensure_search_indexes_after_update(db).await;
+    validate_updated_database(db, progress).await?;
+    eprintln!(
+        "update: imported {imported} CVE record(s) from {}",
+        zip.display()
+    );
+    Ok(())
+}
+
+async fn update_from_remote_sources(
+    db: &SqlxDatabase,
+    args: &Args,
+    progress: &Option<IngestProgressCallback>,
+) -> Result<(), String> {
+    emit_update_progress(progress, "-", "applying CVE delta archives");
+    eprintln!("update: applying CVE delta archives");
+    let applied_paths =
+        apply_delta_updates_with_progress(db, None, args.max_chunks, progress.clone()).await?;
+    cleanup_applied_delta_archives(&applied_paths, args.keep);
+    emit_update_progress(progress, "-", "synchronizing CWE catalog");
+    sync_cwe_catalog(db.clone()).await?;
+    emit_update_progress(progress, "-", "synchronizing CAPEC catalog");
+    sync_capec_catalog(db.clone()).await?;
+    let saved_selection = db
+        .metadata_value(super::common::OSV_IMPORT_ID_PREFIXES_METADATA_KEY)
         .await
-        .map_err(|error| format!("failed to record local delta asset: {error}"))?;
-        emit_update_progress(&progress, "-", "validating database");
-        db.check_search_integrity_quick()
-            .await
-            .map_err(|error| format!("post-update database check failed: {error}"))?;
-        db.close()
-            .await
-            .map_err(|error| format!("failed to close database: {error}"))?;
-        eprintln!(
-            "update: imported {imported} CVE record(s) from {}",
-            zip.display()
-        );
-        return Ok(());
+        .map_err(|error| format!("failed to read OSV selection: {error}"))?;
+    if let Some(selection) = OsvImportSelection::from_metadata(saved_selection.as_deref()) {
+        emit_update_progress(progress, "-", "synchronizing OSV advisories");
+        sync_osv_with_timeouts(
+            db.clone(),
+            "update",
+            selection,
+            args.osv_refresh_all,
+            args.osv_download_timeout_secs
+                .map(|seconds| Duration::from_secs(seconds.get().into()))
+                .unwrap_or(super::common::OSV_DOWNLOAD_BUDGET),
+            args.osv_sync_timeout_secs
+                .map(|seconds| Duration::from_secs(seconds.get().into()))
+                .unwrap_or(super::common::OSV_IMPORT_TIMEOUT),
+        )
+        .await?;
     }
-    let sqlx_db = connect_database(db_url).await?;
-    if sqlx_db.check_required_schema().await.is_ok() {
-        emit_update_progress(&progress, "-", "applying CVE delta archives");
-        eprintln!("update: applying CVE delta archives");
-        let applied_paths = if progress.is_some() {
-            apply_delta_updates_with_progress(&sqlx_db, None, args.max_chunks, progress.clone())
-                .await?
-        } else {
-            apply_delta_updates(&sqlx_db, None, args.max_chunks).await?
-        };
-        let cve_changed = !applied_paths.is_empty();
-        emit_update_progress(&progress, "-", "synchronizing CWE catalog");
-        sync_cwe_catalog(sqlx_db.clone()).await?;
-        emit_update_progress(&progress, "-", "synchronizing CAPEC catalog");
-        sync_capec_catalog(sqlx_db.clone()).await?;
-        let saved_selection = sqlx_db
-            .metadata_value(super::common::OSV_IMPORT_ID_PREFIXES_METADATA_KEY)
-            .await
-            .map_err(|error| format!("failed to read OSV selection: {error}"))?;
-        if let Some(selection) = OsvImportSelection::from_metadata(saved_selection.as_deref()) {
-            emit_update_progress(&progress, "-", "synchronizing OSV advisories");
-            sync_osv_with_refresh(sqlx_db.clone(), "update", selection, args.osv_refresh_all)
-                .await?;
-        }
-        emit_update_progress(&progress, "-", "synchronizing risk feeds");
-        sync_risk_feeds(sqlx_db.clone(), "update", cve_changed).await?;
-        emit_update_progress(&progress, "-", "validating database");
-        sqlx_db
-            .check_search_integrity_quick()
-            .await
-            .map_err(|error| format!("post-update database check failed: {error}"))?;
-        sqlx_db
-            .close()
-            .await
-            .map_err(|error| format!("failed to close database: {error}"))?;
-        for path in applied_paths {
-            cleanup_processed_cve_archive(&path, CveArchiveOwnership::Downloaded, args.keep)?;
-        }
-        return Ok(());
-    }
-    let error = sqlx_db.check_required_schema().await.unwrap_err();
-    let _ = sqlx_db.close().await;
-    Err(format!("database rebuild required before update: {error}"))
+    emit_update_progress(progress, "-", "synchronizing risk feeds");
+    sync_risk_feeds(db.clone(), "update").await?;
+    validate_updated_database(db, progress).await
+}
+
+async fn validate_updated_database(
+    db: &SqlxDatabase,
+    progress: &Option<IngestProgressCallback>,
+) -> Result<(), String> {
+    emit_update_progress(progress, "-", "validating database");
+    db.check_search_integrity_quick()
+        .await
+        .map_err(|error| format!("post-update database check failed: {error}"))
 }
 
 fn emit_update_progress(
@@ -222,7 +242,6 @@ pub async fn run_default_with_progress_and_keep(
 mod tests {
     use super::*;
     use clap::{CommandFactory, Parser};
-    use qanvuli_core::database::SqlxDatabase;
     use sqlx::Connection;
     use std::io::Write;
 
@@ -240,6 +259,27 @@ mod tests {
             assert!(UpdateCli::try_parse_from(args).is_err());
         }
         assert!(UpdateCli::try_parse_from(["update", "--osv-refresh-all"]).is_ok());
+    }
+
+    #[test]
+    fn update_accepts_independent_positive_osv_timeouts() {
+        let args = UpdateCli::try_parse_from([
+            "update",
+            "--osv-download-timeout-secs",
+            "90",
+            "--osv-sync-timeout-secs",
+            "300",
+        ])
+        .unwrap()
+        .args;
+        assert_eq!(
+            args.osv_download_timeout_secs.map(NonZeroU32::get),
+            Some(90)
+        );
+        assert_eq!(args.osv_sync_timeout_secs.map(NonZeroU32::get), Some(300));
+        for flag in ["--osv-download-timeout-secs", "--osv-sync-timeout-secs"] {
+            assert!(UpdateCli::try_parse_from(["update", flag, "0"]).is_err());
+        }
     }
 
     #[test]

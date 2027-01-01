@@ -18,14 +18,21 @@ impl SqlxDatabase {
         self.writer
             .with_connection(|connection| {
                 Box::pin(async move {
-                    let rows: Vec<SqlxCveSummary> = sqlx::query_as(
-                        "SELECT DISTINCT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve c JOIN cve_affected a ON a.cve_db_id=c.id WHERE (? OR c.state=0) AND (? IS NULL OR a.vendor LIKE '%' || ? || '%') AND (a.product LIKE '%' || ? || '%' OR a.package_name LIKE '%' || ? || '%') AND (? IS NULL OR c.published_at>=?) AND (? IS NULL OR c.updated_at>=?) ORDER BY c.published_at DESC, c.cve_id DESC LIMIT ? OFFSET ?",
+                    let names = super::cve::optional_index_hint(
+                        &mut *connection,
+                        super::cve::AFFECTED_NAMES_INDEX,
                     )
+                    .await?;
+                    let rows: Vec<SqlxCveSummary> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                        // The publication index yields this order, so the walk stops once the page
+                        // is full and reads `cve` rows only for matching components.
+                        "SELECT c.cve_id, c.state, c.published_at, c.updated_at, c.title, c.description_en FROM cve AS c INDEXED BY idx_cve_published_at_cve_id WHERE c.id IN (SELECT a.cve_db_id FROM cve_affected AS a{names} WHERE (? IS NULL OR a.vendor LIKE '%' || ? || '%') AND (a.product LIKE '%' || ? || '%' OR a.package_name LIKE '%' || ? || '%')) AND (? OR c.state=0) AND (? IS NULL OR c.published_at>=?) AND (? IS NULL OR c.updated_at>=?) ORDER BY c.published_at DESC, c.cve_id DESC LIMIT ? OFFSET ?",
+                    )))
+                    .bind(&vendor)
+                    .bind(&vendor)
+                    .bind(&component)
+                    .bind(&component)
                     .bind(include_rejected)
-                    .bind(&vendor)
-                    .bind(&vendor)
-                    .bind(&component)
-                    .bind(&component)
                     .bind(&published_since)
                     .bind(&published_since)
                     .bind(&updated_since)
@@ -275,7 +282,8 @@ impl SqlxDatabase {
                 // CVE List supplements OSV for package advisories that have not
                 // been mirrored into OSV. package_name is authoritative when it
                 // exists; product is the documented fallback for older records.
-                let cve_statement = cve_package_candidates_sql();
+                let names = super::cve::optional_index_hint(&mut *connection, super::cve::AFFECTED_NAMES_INDEX).await?;
+                let cve_statement = cve_package_candidates_sql(&names);
                 let cve_candidates: Vec<CvePackageCandidate> = sqlx::query_as(sqlx::AssertSqlSafe(cve_statement))
                 .bind(&input_json)
                 .fetch_all(&mut *connection)
@@ -345,9 +353,10 @@ impl SqlxDatabase {
                                 .or(default_status.as_deref())
                                 .is_none_or(|status| status.eq_ignore_ascii_case("affected"))
                         })
-                        .filter_map(|version| {
-                            version.less_than.clone().or(version.less_than_or_equal.clone())
-                        })
+                        // `lessThanOrEqual` names the last affected version and `*` an open or
+                        // wildcard bound, so neither identifies a release containing the fix.
+                        .filter_map(|version| version.less_than.clone())
+                        .filter(|version| !version.contains('*'))
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect::<Vec<_>>();
@@ -526,17 +535,18 @@ fn package_candidates_sql(coverage_only: bool) -> String {
     )
 }
 
-fn cve_package_candidates_sql() -> String {
+fn cve_package_candidates_sql(names_hint: &str) -> String {
     let name = sql_normalized_cve_component_name(
         "COALESCE(NULLIF(affected.package_name, ''), affected.product)",
     );
     let input_name = sql_normalized_cve_component_name("json_extract(value, '$.package')");
-    // Schema 12 has no index for this CVE normalization. Test membership in the
-    // whole input set once per affected row, rather than once per input package.
+    // No index stores this CVE normalization. Test membership in the whole input set
+    // once per affected name, rather than once per input package. The optional name
+    // index covers this scan, so it does not read the wide affected rows.
     // Materialize only matching IDs/names; read large JSON payloads afterwards.
     // Joining back to input preserves duplicate queries and their original order.
     format!(
-        "WITH input AS MATERIALIZED (SELECT CAST(key AS INTEGER) AS query_index, {input_name} AS name FROM json_each(?)), candidates AS MATERIALIZED (SELECT affected.id, {name} AS name FROM cve_affected affected WHERE {name} IN (SELECT name FROM input)) SELECT input.query_index, c.cve_id, affected.default_status, affected.raw_json, affected.package_name, affected.product, affected.collection_url FROM candidates JOIN input ON candidates.name=input.name JOIN cve_affected affected ON affected.id=candidates.id JOIN cve c ON c.id=affected.cve_db_id WHERE c.state=0 ORDER BY input.query_index, c.cve_id, affected.id"
+        "WITH input AS MATERIALIZED (SELECT CAST(key AS INTEGER) AS query_index, {input_name} AS name FROM json_each(?)), candidates AS MATERIALIZED (SELECT affected.id, {name} AS name FROM cve_affected affected{names_hint} WHERE {name} IN (SELECT name FROM input)) SELECT input.query_index, c.cve_id, affected.default_status, affected.raw_json, affected.package_name, affected.product, affected.collection_url FROM candidates JOIN input ON candidates.name=input.name JOIN cve_affected affected ON affected.id=candidates.id JOIN cve c ON c.id=affected.cve_db_id WHERE c.state=0 ORDER BY input.query_index, c.cve_id, affected.id"
     )
 }
 
@@ -571,15 +581,16 @@ mod query_plan_tests {
             let input_name = sql_normalized_cve_component_name("input.package_name");
             let legacy = format!("WITH input AS (SELECT CAST(key AS INTEGER) AS query_index, json_extract(value, '$.package') AS package_name FROM json_each(?)) SELECT input.query_index, c.cve_id, affected.default_status, affected.raw_json, affected.package_name, affected.product, affected.collection_url FROM input JOIN cve_affected affected ON {name}={input_name} JOIN cve c ON c.id=affected.cve_db_id WHERE c.state=0 ORDER BY input.query_index,c.cve_id,affected.id");
             let expected: Vec<CvePackageCandidate> = sqlx::query_as(sqlx::AssertSqlSafe(legacy)).bind(&input).fetch_all(&mut *connection).await?;
-            let actual: Vec<CvePackageCandidate> = sqlx::query_as(sqlx::AssertSqlSafe(cve_package_candidates_sql())).bind(&input).fetch_all(&mut *connection).await?;
+            let actual: Vec<CvePackageCandidate> = sqlx::query_as(sqlx::AssertSqlSafe(cve_package_candidates_sql(" INDEXED BY idx_cve_affected_names"))).bind(&input).fetch_all(&mut *connection).await?;
             assert_eq!(actual, expected);
             assert_eq!(actual.len(), 300);
-            let plan = format!("EXPLAIN QUERY PLAN {}", cve_package_candidates_sql());
+            let plan = format!("EXPLAIN QUERY PLAN {}", cve_package_candidates_sql(" INDEXED BY idx_cve_affected_names"));
             let rows = sqlx::query(sqlx::AssertSqlSafe(plan)).bind(&input).fetch_all(&mut *connection).await?;
             let details = rows.iter().map(|row| row.get::<String,_>("detail")).collect::<Vec<_>>().join("\n");
             assert!(details.contains("LIST SUBQUERY"), "{details}");
             assert!(!details.contains("CORRELATED"), "{details}");
             assert!(details.contains("MATERIALIZE candidates"), "{details}");
+            assert!(details.contains("SCAN affected USING COVERING INDEX idx_cve_affected_names"), "{details}");
             Ok(())
         })).await.unwrap();
     }
